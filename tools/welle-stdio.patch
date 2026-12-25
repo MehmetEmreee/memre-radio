@@ -1,0 +1,16 @@
+--- a/src/welle-cli/welle-cli.cpp
++++ b/src/welle-cli/welle-cli.cpp
+@@ -490,8 +490,13 @@
+     return options;
+ }
+ 
++#include "memre-dab.h"
++
+ int main(int argc, char **argv)
+ {
++    if (argc >= 2 && (std::string(argv[1]) == "--memre-pipe" ||
++                      std::string(argv[1]) == "--memre-probe"))
++        return memre::run(argc, argv);
+     auto options = parse_cmdline(argc, argv);
+     version();
+ 

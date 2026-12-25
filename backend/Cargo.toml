@@ -1,0 +1,43 @@
+[package]
+name = "memre-radio"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# MEMRE_SOURCE=replay: plays recorded IQ from MEMRE_IQ_DIR instead of a B210.
+replay = []
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws", "multipart"] }
+bytes = "1"
+chrono = "0.4"
+cpal = "0.17"
+futures-util = "0.3"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
+rand = "0.9"
+regex = "1"
+ringbuf = "0.4"
+rusqlite = "0.40"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+# The wideband tests synthesise and scan a full 25.6 MS/s FM band.
+[profile.test]
+opt-level = 2

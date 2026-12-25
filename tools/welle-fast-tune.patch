@@ -1,0 +1,968 @@
+diff --git a/src/backend/dab-audio.cpp b/src/backend/dab-audio.cpp
+index 2e4fd56..9c68b47 100644
+--- a/src/backend/dab-audio.cpp
++++ b/src/backend/dab-audio.cpp
+@@ -22,6 +22,9 @@
+  *    Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+  */
+ 
++#include "memre-qos.h"
++#include <algorithm>
++#include <cstdlib>
+ #include <iostream>
+ #include <vector>
+ #include "dab-constants.h"
+@@ -43,6 +46,16 @@
+ //
+ //
+ //  fragmentsize == Length * CUSize
++// Room for at least 32 CIFs (768 ms). The previous fixed 4 MB per subchannel
++// dominated the memory use when all services of an ensemble are followed.
++static uint32_t ringSize(int fragmentSize)
++{
++    uint32_t size = 32768;
++    while (size < 32u * fragmentSize)
++        size *= 2;
++    return size;
++}
++
+ DabAudio::DabAudio(
+         AudioServiceComponentType dabModus,
+         int16_t fragmentSize,
+@@ -52,7 +65,7 @@ DabAudio::DabAudio(
+         const std::string& dumpFileName,
+         bool decodeAudio) :
+     myProgrammeHandler(phi),
+-    mscBuffer(64 * 32768),
++    mscBuffer(ringSize(fragmentSize)),
+     dumpFileName(dumpFileName)
+ {
+     this->dabModus         = dabModus;
+@@ -83,6 +96,17 @@ DabAudio::DabAudio(
+     ourThread = std::thread(&DabAudio::run, this);
+ }
+ 
++void DabAudio::reset()
++{
++    // The data already queued is dropped by the decoder thread, which owns the
++    // de-interleaver. Buffered audio must be gone when this returns.
++    {
++        std::lock_guard<std::mutex> lock(ourMutex);
++        resetAt = cifsWritten;
++    }
++    our_dabProcessor->reset();
++}
++
+ void DabAudio::setDecodeAudio(bool enabled)
+ {
+     if (our_dabProcessor)
+@@ -97,7 +121,10 @@ void DabAudio::setMOTAppType(int appType)
+ 
+ DabAudio::~DabAudio()
+ {
+-    running = false;
++    {
++        std::lock_guard<std::mutex> lock(ourMutex);
++        running = false;
++    }
+ 
+     if (ourThread.joinable()) {
+         mscDataAvailable.notify_all();
+@@ -119,46 +146,72 @@ int32_t DabAudio::process(const softbit_t *v, int16_t cnt)
+     }
+ 
+     mscBuffer.putDataIntoBuffer(v, cnt);
++    {
++        std::lock_guard<std::mutex> lock(ourMutex);
++        cifsWritten ++;
++    }
+     mscDataAvailable.notify_all();
+     return fr;
+ }
+ 
++// A complete logical frame needs 16 CIFs (384 ms). The missing quarter after 12
++// is an erasure that the convolutional code can recover with a good signal. The
++// superframe decoder does not start on a frame that still has errors.
++static constexpr int minimumCifs = 12;
+ const int16_t interleaveMap[] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
+ 
+ void DabAudio::run()
+ {
++    memre_live_thread();
+     int16_t i;
+     int16_t countforInterleaver = 0;
+     int16_t interleaverIndex    = 0;
+     std::vector<softbit_t> data(fragmentSize);
+     std::vector<softbit_t> tempX(fragmentSize);
+ 
++    uint64_t cifsRead = 0;
++    uint64_t resetDone = 0;
++
+     while (running) {
+         std::unique_lock<std::mutex> lock(ourMutex);
+-        while (running && mscBuffer.GetRingBufferReadAvailable() <= fragmentSize) {
++        while (running && mscBuffer.GetRingBufferReadAvailable() < fragmentSize) {
+             mscDataAvailable.wait(lock);
+         }
+         if (!running)
+             break;
++        const uint64_t resetWanted = resetAt;
+ 
+         // mscBuffer is threadsafe to access, no need to keep the lock
+         lock.unlock();
+ 
+         PROFILE(DAGetMSCData);
+         mscBuffer.getDataFromBuffer(data.data(), fragmentSize);
++        if (cifsRead ++ < resetWanted)
++            continue;
++        if (resetDone != resetWanted) {
++            resetDone = resetWanted;
++            countforInterleaver = 0;
++            // Zero is an erasure for the Viterbi decoder.
++            for (auto& cif : interleaveData)
++                std::fill(cif.begin(), cif.end(), 0);
++            our_dabProcessor->reset();
++        }
+ 
+         PROFILE(DADeinterleave);
++        // Bits are sent 0..15 CIFs late (EN 300 401, 12), so the current CIF
++        // already completes the logical frame that started 15 CIFs ago.
++        std::copy(data.begin(), data.end(), interleaveData[interleaverIndex].begin());
+         for (i = 0; i < fragmentSize; i ++) {
+-            tempX[i] = interleaveData[(interleaverIndex +
++            tempX[i] = interleaveData[(interleaverIndex + 1 +
+                     interleaveMap[i & 017]) & 017][i];
+-            interleaveData[interleaverIndex][i] = data[i];
+         }
+         interleaverIndex = (interleaverIndex + 1) & 0x0F;
+ 
+         //  only continue when de-interleaver is filled
+-        if (countforInterleaver <= 15) {
++        if (countforInterleaver < minimumCifs) {
+             countforInterleaver ++;
+-            continue;
++            if (countforInterleaver < minimumCifs)
++                continue;
+         }
+ 
+         PROFILE(DADeconvolve);
+diff --git a/src/backend/dab-audio.h b/src/backend/dab-audio.h
+index 290a24e..f3f4d67 100644
+--- a/src/backend/dab-audio.h
++++ b/src/backend/dab-audio.h
+@@ -55,6 +55,7 @@ class DabAudio : public DabVirtual
+         DabAudio& operator=(const DabAudio&) = delete;
+ 
+         int32_t process(const softbit_t *v, int16_t cnt);
++        void reset() override;
+         void setDecodeAudio(bool enabled) override;
+         void setMOTAppType(int appType) override;
+ 
+@@ -79,6 +80,10 @@ class DabAudio : public DabVirtual
+         std::unique_ptr<DabProcessor> our_dabProcessor;
+         RingBuffer<softbit_t> mscBuffer;
+ 
++        // CIFs written so far, and the count at which reset() was requested.
++        uint64_t cifsWritten = 0;
++        uint64_t resetAt = 0;
++
+         const std::string dumpFileName;
+ };
+ 
+diff --git a/src/backend/dab-processor.h b/src/backend/dab-processor.h
+index f8b1731..09df317 100644
+--- a/src/backend/dab-processor.h
++++ b/src/backend/dab-processor.h
+@@ -32,6 +32,7 @@ class DabProcessor {
+     public:
+         virtual ~DabProcessor() = default;
+         virtual void addtoFrame(uint8_t *) = 0;
++        virtual void reset() {}
+         virtual void setDecodeAudio(bool) {}
+         virtual void setMOTAppType(int) {}
+ };
+diff --git a/src/backend/dab-virtual.h b/src/backend/dab-virtual.h
+index dec5f4b..e333d8a 100644
+--- a/src/backend/dab-virtual.h
++++ b/src/backend/dab-virtual.h
+@@ -31,6 +31,7 @@ class DabVirtual {
+     public:
+         virtual ~DabVirtual() {}
+         virtual int32_t process(const softbit_t *v, int16_t cnt) = 0;
++        virtual void reset() {}
+         virtual void setDecodeAudio(bool) {}
+         virtual void setMOTAppType(int) {}
+ };
+diff --git a/src/backend/dabplus_decoder.cpp b/src/backend/dabplus_decoder.cpp
+index 9526def..4cb0c24 100644
+--- a/src/backend/dabplus_decoder.cpp
++++ b/src/backend/dabplus_decoder.cpp
+@@ -46,7 +46,51 @@ SuperframeFilter::~SuperframeFilter() {
+ 	delete aac_dec;
+ }
+ 
++void SuperframeFilter::CreateDecoder() {
++	delete aac_dec;
++	aac_dec = nullptr;
++#ifdef DABLIN_AAC_FAAD2
++	aac_dec = new AACDecoderFAAD2(observer, sf_format, enable_float32);
++#endif
++#ifdef DABLIN_AAC_FDKAAC
++	aac_dec = new AACDecoderFDKAAC(observer, sf_format);
++#endif
++}
++
++void SuperframeFilter::Reset() {
++	std::lock_guard<std::mutex> lock(mutex);
++	frame_count = 0;
++	started = false;
++	skipped_starts = 0;
++	history.clear();
++	// The old overlap belongs to audio from before the interruption.
++	delete aac_dec;
++	aac_dec = nullptr;
++}
++
++void SuperframeFilter::SetDecodeAudio(bool enabled) {
++	std::lock_guard<std::mutex> lock(mutex);
++	const bool was_enabled = decode_audio.exchange(enabled, std::memory_order_relaxed);
++	if(!enabled) {
++		delete aac_dec;
++		aac_dec = nullptr;
++		return;
++	}
++	if(was_enabled || !sf_format_set)
++		return;
++	CreateDecoder();
++	for(auto& superframe : history) {
++		for(auto& au : superframe) {
++			if(au.empty())
++				observer->AudioError("AU");
++			else
++				aac_dec->DecodeFrame(au.data(), au.size());
++		}
++	}
++}
++
+ void SuperframeFilter::Feed(const uint8_t *data, size_t len) {
++	std::lock_guard<std::mutex> lock(mutex);
+ 	// check frame len
+ 	if(frame_len) {
+ 		if(frame_len != len) {
+@@ -119,18 +163,27 @@ void SuperframeFilter::Feed(const uint8_t *data, size_t len) {
+ 	}
+ 
+ 	const bool want_audio = decode_audio.load(std::memory_order_relaxed);
+-	if(want_audio && !aac_dec) {
+-#ifdef DABLIN_AAC_FAAD2
+-		aac_dec = new AACDecoderFAAD2(observer, sf_format, enable_float32);
+-#endif
+-#ifdef DABLIN_AAC_FDKAAC
+-		aac_dec = new AACDecoderFDKAAC(observer, sf_format);
+-#endif
+-	} else if(!want_audio && aac_dec) {
+-		delete aac_dec;
+-		aac_dec = nullptr;
++	if(want_audio && !aac_dec)
++		CreateDecoder();
++	if(!started) {
++		bool complete = true;
++		for(int i = 0; i < num_aus; i++) {
++			const uint8_t *au_data = sf + au_start[i];
++			const size_t au_len = au_start[i+1] - au_start[i];
++			complete = complete && au_len > 2 && CalcCRC::CalcCRC_CRC16_CCITT.Calc(au_data, au_len - 2) ==
++				(au_data[au_len-2] << 8 | au_data[au_len-1]);
++		}
++		if(!complete && ++skipped_starts <= MAX_SKIPPED_STARTS) {
++			frame_count = 0;
++			return;
++		}
++		started = true;
+ 	}
+ 
++	history.emplace_back(num_aus);
++	if(history.size() > HISTORY_SUPERFRAMES)
++		history.pop_front();
++
+ 	// decode frames
+ 	for(int i = 0; i < num_aus; i++) {
+ 		uint8_t *au_data = sf + au_start[i];
+@@ -144,6 +197,7 @@ void SuperframeFilter::Feed(const uint8_t *data, size_t len) {
+ 		}
+ 
+ 		au_len -= 2;
++		history.back()[i].assign(au_data, au_data + au_len);
+ 		if(aac_dec)
+ 			aac_dec->DecodeFrame(au_data, au_len);
+ 		CheckForPAD(au_data, au_len);
+@@ -255,19 +309,9 @@ void SuperframeFilter::ProcessFormat() {
+ 	format.bitrate_kbps = sf_len / 120 * 8;
+ 	observer->FormatChange(format);
+ 
+-	if(decode_audio.load(std::memory_order_relaxed)) {
+-		delete aac_dec;
+-		aac_dec = nullptr;
+-#ifdef DABLIN_AAC_FAAD2
+-		aac_dec = new AACDecoderFAAD2(observer, sf_format, enable_float32);
+-#endif
+-#ifdef DABLIN_AAC_FDKAAC
+-		aac_dec = new AACDecoderFDKAAC(observer, sf_format);
+-#endif
+-	} else if(aac_dec) {
+-		delete aac_dec;
+-		aac_dec = nullptr;
+-	}
++	history.clear();
++	if(decode_audio.load(std::memory_order_relaxed))
++		CreateDecoder();
+ }
+ 
+ 
+diff --git a/src/backend/dabplus_decoder.h b/src/backend/dabplus_decoder.h
+index b3c4d50..32cffcd 100644
+--- a/src/backend/dabplus_decoder.h
++++ b/src/backend/dabplus_decoder.h
+@@ -25,6 +25,9 @@
+ #include <stdexcept>
+ #include <string>
+ #include <atomic>
++#include <deque>
++#include <mutex>
++#include <vector>
+ 
+ #if !(defined(DABLIN_AAC_FAAD2) ^ defined(DABLIN_AAC_FDKAAC))
+ #error "You must select a AAC decoder by defining either DABLIN_AAC_FAAD2 or DABLIN_AAC_FDKAAC!"
+@@ -161,6 +164,20 @@ private:
+ 
+ 	BitWriter au_bw;
+ 
++	// Access units of the last superframes, kept while audio decoding is off.
++	// Enabling it then yields enough PCM to start playing at once.
++	// An empty unit marks one that failed its CRC.
++	static constexpr size_t HISTORY_SUPERFRAMES = 3;
++	std::mutex mutex;
++	std::deque<std::vector<std::vector<uint8_t>>> history;
++
++	// Do not start on a damaged superframe, a short fragment followed by a gap
++	// sounds worse than starting 120 ms later. Give up waiting after a few.
++	static constexpr int MAX_SKIPPED_STARTS = 3;
++	bool started = false;
++	int skipped_starts = 0;
++
++	void CreateDecoder();
+ 	bool CheckSync();
+ 	void ProcessFormat();
+ 	void ProcessUntouchedStream(const uint8_t *data, size_t len);
+@@ -170,7 +187,8 @@ public:
+ 	~SuperframeFilter();
+ 
+ 	void Feed(const uint8_t *data, size_t len);
+-	void SetDecodeAudio(bool enabled) override { decode_audio.store(enabled, std::memory_order_relaxed); }
++	void Reset() override;
++	void SetDecodeAudio(bool enabled) override;
+ };
+ 
+ 
+diff --git a/src/backend/decoder_adapter.cpp b/src/backend/decoder_adapter.cpp
+index 3f90adb..0dbef9b 100644
+--- a/src/backend/decoder_adapter.cpp
++++ b/src/backend/decoder_adapter.cpp
+@@ -171,6 +171,11 @@ void DecoderAdapter::PADChangeSlide(const MOT_FILE &slide)
+     myInterface.onMOT(mot_file);
+ }
+ 
++void DecoderAdapter::reset()
++{
++    decoder->Reset();
++}
++
+ void DecoderAdapter::setDecodeAudio(bool enabled)
+ {
+     if (decoder)
+diff --git a/src/backend/decoder_adapter.h b/src/backend/decoder_adapter.h
+index f4eb517..484654b 100644
+--- a/src/backend/decoder_adapter.h
++++ b/src/backend/decoder_adapter.h
+@@ -48,6 +48,7 @@ class DecoderAdapter: public DabProcessor, public SubchannelSinkObserver, public
+                      bool decodeAudio = true);
+ 
+         virtual void addtoFrame(uint8_t *v);
++        void reset() override;
+         void setDecodeAudio(bool enabled) override;
+         void setMOTAppType(int appType) override;
+ 
+diff --git a/src/backend/fib-processor.cpp b/src/backend/fib-processor.cpp
+index 3cd1872..fdca2d4 100644
+--- a/src/backend/fib-processor.cpp
++++ b/src/backend/fib-processor.cpp
+@@ -322,7 +322,8 @@ int16_t FIBProcessor::HandleFIG0Extension2(
+         serviceRepeatCount[SId]++;
+     }
+ 
+-    if (findServiceId(SId) == nullptr and serviceRepeatCount[SId] >= 2) {
++    if (findServiceId(SId) == nullptr and
++            (serviceRepeatCount[SId] >= 2 or SId == expectedService)) {
+         services.emplace_back(SId);
+         myRadioInterface.onServiceDetected(SId);
+     }
+diff --git a/src/backend/fib-processor.h b/src/backend/fib-processor.h
+index 921b01c..3efb705 100644
+--- a/src/backend/fib-processor.h
++++ b/src/backend/fib-processor.h
+@@ -25,6 +25,7 @@
+ #ifndef FIB_PROCESSOR
+ #define FIB_PROCESSOR
+ 
++#include <atomic>
+ #include <vector>
+ #include <list>
+ #include <unordered_map>
+@@ -45,6 +46,9 @@ class FIBProcessor {
+         void clearEnsemble();
+ 
+         // Called from the frontend
++        /* Accept this service as soon as it is announced once. FIBs carry a
++         * CRC, the repeat counter only guards the unattended service list. */
++        void expectService(uint32_t sId) { expectedService = sId; }
+         uint16_t getEnsembleId() const;
+         uint8_t getEnsembleEcc() const;
+         DabLabel getEnsembleLabel() const;
+@@ -55,6 +59,7 @@ class FIBProcessor {
+         std::chrono::system_clock::time_point getTimeLastFCT0Frame() const;
+ 
+     private:
++        std::atomic<uint32_t> expectedService{0};
+         RadioControllerInterface& myRadioInterface;
+         Service *findServiceId(uint32_t serviceId);
+         ServiceComponent *findComponent(uint32_t serviceId, int16_t SCIdS);
+diff --git a/src/backend/memre-qos.h b/src/backend/memre-qos.h
+new file mode 100644
+index 0000000..e9d9301
+--- /dev/null
++++ b/src/backend/memre-qos.h
+@@ -0,0 +1,10 @@
++#pragma once
++
++// Live audio must keep up with real time while other programs keep every core busy.
++// Threads do not inherit this on macOS, so each decoding thread asks for it.
++#ifdef __APPLE__
++#include <pthread/qos.h>
++inline void memre_live_thread() { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); }
++#else
++inline void memre_live_thread() {}
++#endif
+diff --git a/src/backend/msc-handler.cpp b/src/backend/msc-handler.cpp
+index 3d6bffa..2106db4 100644
+--- a/src/backend/msc-handler.cpp
++++ b/src/backend/msc-handler.cpp
+@@ -107,6 +107,15 @@ bool MscHandler::addSubchannel(
+     return true;
+ }
+ 
++void MscHandler::resetSubchannels()
++{
++    std::lock_guard<std::mutex> lock(mutex);
++    for (const auto& stream : streams) {
++        if (stream.dabHandler)
++            stream.dabHandler->reset();
++    }
++}
++
+ bool MscHandler::setSubchannelAudio(const Subchannel& sub, bool decodeAudio)
+ {
+     std::lock_guard<std::mutex> lock(mutex);
+diff --git a/src/backend/msc-handler.h b/src/backend/msc-handler.h
+index 56372f5..a9cce68 100644
+--- a/src/backend/msc-handler.h
++++ b/src/backend/msc-handler.h
+@@ -58,6 +58,8 @@ class MscHandler
+                 const Subchannel& sub,
+                 bool decodeAudio = true);
+ 
++        /* Forget received data, keep the selected subchannels. */
++        void resetSubchannels();
+         bool setSubchannelAudio(const Subchannel& sub, bool decodeAudio);
+         bool setSubchannelMOTAppType(const Subchannel& sub, int appType);
+ 
+diff --git a/src/backend/ofdm-decoder.cpp b/src/backend/ofdm-decoder.cpp
+index 10e0444..90b2c76 100644
+--- a/src/backend/ofdm-decoder.cpp
++++ b/src/backend/ofdm-decoder.cpp
+@@ -27,6 +27,7 @@
+  *  its invocation results in 2 * Tu bits
+  */
+ 
++#include "memre-qos.h"
+ #include <cstddef>
+ #include "ofdm-decoder.h"
+ #include "various/profiling.h"
+@@ -48,7 +49,6 @@ OfdmDecoder::OfdmDecoder(
+     radioInterface(mr),
+     ficHandler(ficHandler),
+     mscHandler(mscHandler),
+-    pending_symbols(params.L),
+     phaseReference(params.T_u),
+     fft_handler(p.T_u),
+     interleaver(p),
+@@ -67,8 +67,12 @@ OfdmDecoder::OfdmDecoder(
+ 
+ OfdmDecoder::~OfdmDecoder()
+ {
+-    running = false;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        running = false;
++    }
+     pending_symbols_cv.notify_all();
++    symbols_consumed_cv.notify_all();
+     if (thread.joinable()) {
+         thread.join();
+     }
+@@ -76,8 +80,12 @@ OfdmDecoder::~OfdmDecoder()
+ 
+ void OfdmDecoder::reset()
+ {
+-    running = false;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        running = false;
++    }
+     pending_symbols_cv.notify_all();
++    symbols_consumed_cv.notify_all();
+     if (thread.joinable()) {
+         thread.join();
+     }
+@@ -92,60 +100,73 @@ void OfdmDecoder::reset()
+  */
+ void OfdmDecoder::workerthread()
+ {
+-    int currentSym = 0;
+-
++    memre_live_thread();
+     running = true;
+ 
++    std::unique_lock<std::mutex> lock(mutex);
+     while (running) {
+-        std::unique_lock<std::mutex> lock(mutex);
+-        pending_symbols_cv.wait_for(lock, std::chrono::milliseconds(100));
++        pending_symbols_cv.wait(lock, [&]() { return !pending_symbols.empty() || !running; });
++        if (!running)
++            break;
++        const auto next = std::move(pending_symbols.front());
++        pending_symbols.pop_front();
++        symbols_consumed_cv.notify_one();
++        lock.unlock();
+ 
+-        if (currentSym == 0) {
++        if (next.first == DISCONTINUITY) {
++            mscHandler.resetSubchannels();
++        }
++        else if (next.first == 0) {
+             constellationPoints.clear();
+             constellationPoints.reserve(
+                     (params.L-1) * params.K / constellationDecimation);
++            processPRS(next.second);
+         }
+-
+-        while (num_pending_symbols > 0 && running) {
+-
+-            if (currentSym == 0)
+-                processPRS();
+-            else
+-                decodeDataSymbol(currentSym);
+-
+-            currentSym = (currentSym + 1) % (params.L);
+-            num_pending_symbols -= 1;
+-
+-            if (currentSym == 0) {
++        else {
++            decodeDataSymbol(next.first, next.second);
++            if (next.first == params.L - 1) {
+                 radioInterface.onConstellationPoints(
+                         std::move(constellationPoints));
+                 constellationPoints.clear();
+-                constellationPoints.reserve(
+-                        (params.L-1) * params.K / constellationDecimation);
+             }
+         }
++        lock.lock();
+     }
+ 
+     std::clog << "OFDM-decoder:" <<  "closing down now" << std::endl;
+ }
+ 
+-void OfdmDecoder::pushAllSymbols(std::vector<std::vector<DSPCOMPLEX> >&& syms)
++void OfdmDecoder::pushSymbols(std::vector<std::vector<DSPCOMPLEX> >& frame, int first, int end)
+ {
+     std::unique_lock<std::mutex> lock(mutex);
++    // Bounded to two frames. Backpressure then reaches the sample input.
++    symbols_consumed_cv.wait(lock, [&]() {
++        return pending_symbols.size() < size_t(2 * params.L) || !running; });
++    for (int sym = first; sym < end; sym ++)
++        pending_symbols.emplace_back(sym, std::move(frame[sym]));
++    pending_symbols_cv.notify_one();
++}
+ 
+-    pending_symbols = std::move(syms);
+-    num_pending_symbols = pending_symbols.size();
++void OfdmDecoder::pushDiscontinuity()
++{
++    // Clear the audio history before the input can deliver another command, and
++    // once more after the symbol the worker may still be decoding.
++    mscHandler.resetSubchannels();
++    std::unique_lock<std::mutex> lock(mutex);
++    // Whatever is still queued was received before the interruption.
++    pending_symbols.clear();
++    pending_symbols.emplace_back(DISCONTINUITY, std::vector<DSPCOMPLEX>());
+     pending_symbols_cv.notify_one();
+ }
+ 
+ /**
+  * handle symbol 0 as collected from the buffer
+  */
+-void OfdmDecoder::processPRS()
++void OfdmDecoder::processPRS(const std::vector<DSPCOMPLEX>& samples)
+ {
+     PROFILE(ProcessPRS);
+     memcpy (fft_buffer,
+-            pending_symbols[0].data(),
++            samples.data(),
+             params.T_u * sizeof(DSPCOMPLEX));
+     fft_handler.do_FFT ();
+     /**
+@@ -172,11 +193,11 @@ void OfdmDecoder::processPRS()
+  * \brief decodeDataSymbol
+  * do the transforms and hand over the result to the fichandler or mschandler
+  */
+-void OfdmDecoder::decodeDataSymbol(int32_t sym_ix)
++void OfdmDecoder::decodeDataSymbol(int32_t sym_ix, const std::vector<DSPCOMPLEX>& samples)
+ {
+     PROFILE(ProcessSymbol);
+     memcpy (fft_buffer,
+-            pending_symbols[sym_ix].data() + T_g,
++            samples.data() + T_g,
+             params.T_u * sizeof (DSPCOMPLEX));
+     //fftlabel:
+     /**
+diff --git a/src/backend/ofdm-decoder.h b/src/backend/ofdm-decoder.h
+index 3ca6443..27b79a5 100644
+--- a/src/backend/ofdm-decoder.h
++++ b/src/backend/ofdm-decoder.h
+@@ -26,6 +26,7 @@
+ 
+ #include <cstddef>
+ #include <vector>
++#include <deque>
+ #include <thread>
+ #include <condition_variable>
+ #include <mutex>
+@@ -47,7 +48,8 @@ class OfdmDecoder
+                 FicHandler& ficHandler,
+                 MscHandler& mscHandler);
+         ~OfdmDecoder();
+-        void    pushAllSymbols(std::vector<std::vector<DSPCOMPLEX> >&& sym);
++        void    pushSymbols(std::vector<std::vector<DSPCOMPLEX> >& frame, int first, int end);
++        void    pushDiscontinuity();
+         void    reset();
+     private:
+         float get_snr(const DSPCOMPLEX* bins);
+@@ -60,13 +62,15 @@ class OfdmDecoder
+ 
+         std::condition_variable pending_symbols_cv;
+         std::mutex mutex;
+-        int num_pending_symbols = 0;
+-        std::vector<std::vector<DSPCOMPLEX> > pending_symbols;
++        // Symbol number and samples. DISCONTINUITY clears the MSC history.
++        static constexpr int DISCONTINUITY = -1;
++        std::deque<std::pair<int, std::vector<DSPCOMPLEX> > > pending_symbols;
++        std::condition_variable symbols_consumed_cv;
+ 
+         std::thread thread;
+         void workerthread(void);
+-        void processPRS();
+-        void decodeDataSymbol(int32_t n);
++        void processPRS(const std::vector<DSPCOMPLEX>& samples);
++        void decodeDataSymbol(int32_t n, const std::vector<DSPCOMPLEX>& samples);
+ 
+         int32_t T_g;
+         std::vector<DSPCOMPLEX> phaseReference;
+diff --git a/src/backend/ofdm-processor.cpp b/src/backend/ofdm-processor.cpp
+index 62f1e93..2a0fc70 100644
+--- a/src/backend/ofdm-processor.cpp
++++ b/src/backend/ofdm-processor.cpp
+@@ -30,6 +30,7 @@
+  *
+  */
+ 
++#include "memre-qos.h"
+ #include <cstddef>
+ #include "ofdm-processor.h"
+ #include "various/profiling.h"
+@@ -132,6 +133,7 @@ void OFDMProcessor::restart()
+ }
+ 
+ class InputFailure { };
++class Discontinuity { };
+ class NotRunningAnymore { };
+ 
+ /**
+@@ -165,6 +167,8 @@ DSPCOMPLEX OFDMProcessor::getSample(int32_t phase)
+     //  so here, bufferContent > 0
+     input.getSamples (&temp, 1);
+     bufferContent --;
++    if (input.takeDiscontinuity())
++        throw Discontinuity();
+ 
+     //
+     //  OK, we have a sample!!
+@@ -205,6 +209,8 @@ void OFDMProcessor::getSamples(DSPCOMPLEX *v, int16_t n, int32_t phase)
+     //  so here, bufferContent >= n
+     n = input.getSamples (v, n);
+     bufferContent -= n;
++    if (input.takeDiscontinuity())
++        throw Discontinuity();
+ 
+     //  OK, we have samples!!
+     //  first: adjust frequency. We need Hz accuracy
+@@ -224,6 +230,38 @@ void OFDMProcessor::getSamples(DSPCOMPLEX *v, int16_t n, int32_t phase)
+ }
+ 
+ 
++/**
++ * Measure the residual carrier offset on the cyclic prefixes and remove it from
++ * the symbols that are already buffered. The regular loop only corrects a tenth
++ * of the error per 96 ms frame, so a few hundred Hz used to cost up to a second
++ * of undecodable frames after every retune.
++ */
++bool OFDMProcessor::correctAcquisition(std::vector<std::vector<DSPCOMPLEX> >& symbols,
++        DSPCOMPLEX correlation, float energy, int coarseCarriers)
++{
++    // Without a usable prefix correlation the estimate is noise: leave it to the loop.
++    if (energy <= 0 || abs(correlation) < 0.3f * energy)
++        return false;
++    const int32_t fine = lroundf(arg(correlation) / (2 * M_PI) * params.carrierDiff);
++    const int32_t shift = fine + coarseCarriers * params.carrierDiff;
++    if (shift == 0)
++        return true;
++    int32_t phase = 0;
++    for (size_t sym = 0; sym <= acquisitionSymbols; sym ++) {
++        const size_t length = sym == 0 ? T_u : T_s;
++        for (size_t i = 0; i < length; i ++) {
++            phase = (phase - shift + INPUT_RATE) % INPUT_RATE;
++            symbols[sym][i] *= oscillatorTable[phase];
++        }
++    }
++    // Later samples continue with the same phase, the demodulation is differential.
++    localPhase = (localPhase + phase) % INPUT_RATE;
++    int32_t total = coarseCorrector + fineCorrector + shift;
++    coarseCorrector = lroundf(float(total) / params.carrierDiff) * params.carrierDiff;
++    fineCorrector = total - coarseCorrector;
++    return true;
++}
++
+ /***
+  *    \brief run
+  *    The main thread, reading samples,
+@@ -234,6 +272,7 @@ void OFDMProcessor::getSamples(DSPCOMPLEX *v, int16_t n, int32_t phase)
+  */
+ void OFDMProcessor::run()
+ {
++    memre_live_thread();
+     int32_t startIndex;
+     int32_t i;
+     int32_t counter;
+@@ -242,19 +281,29 @@ void OFDMProcessor::run()
+     constexpr int32_t syncBufferMask  = syncBufferSize - 1;
+     float envBuffer[syncBufferSize];
+ 
+-    std::vector<DSPCOMPLEX> ofdmBuffer(params.L * params.T_s);
+-    std::vector<std::vector<DSPCOMPLEX> > allSymbols;
++    std::vector<DSPCOMPLEX> ofdmBuffer(params.T_u);
++    std::vector<std::vector<DSPCOMPLEX> > allSymbols(params.L);
++    bool acquiring = true;
++    bool haveLevel = false;
+ 
++resume:
+     try {
+ 
+         //Initing:
+-        /// first, we need samples to get a reasonable sLevel
+-        sLevel   = 0;
+-        for (i = 0; i < T_F / 2; i ++) {
+-            l1_norm(getSample (0));
++        /// first, we need samples to get a reasonable sLevel. A plain mean over
++        /// a fifth of a frame is unbiased, the slow average then tracks it.
++        if (!haveLevel) {
++            constexpr int parts = 5;
++            float sum = 0;
++            for (i = 0; i < T_F / parts; i ++) {
++                sum += l1_norm(getSample (0));
++            }
++            sLevel = sum / (T_F / parts);
++            haveLevel = true;
+         }
+ notSynced:
+         PROFILE(NotSynced);
++        acquiring = true;
+         if (scanMode && ++attempts > 5) {
+             radioInterface.onSignalPresence(false);
+             scanMode  = false;
+@@ -379,10 +428,33 @@ SyncOnPhase:
+             rro = receiver_options;
+         }
+ 
++        allSymbols[0] = move(ofdmBuffer);
++        ofdmBuffer.resize(params.T_u);
++
++        DSPCOMPLEX FreqCorr = DSPCOMPLEX(0, 0);
++        float prefixEnergy = 0;
++        const auto readSymbol = [&](int sym) {
++            auto& buf = allSymbols[sym];
++            buf.resize(T_s);
++            getSamples(buf.data(), T_s, coarseCorrector + fineCorrector);
++            for (int i = T_u; i < T_s; i ++) {
++                FreqCorr += buf[i] * conj(buf[i - T_u]);
++                if (sym <= acquisitionSymbols)
++                    prefixEnergy += 0.5f * (norm(buf[i]) + norm(buf[i - T_u]));
++            }
++        };
++        int nextSymbol = 1;
++        if (acquiring) {
++            while (nextSymbol <= acquisitionSymbols)
++                readSymbol(nextSymbol ++);
++            if (correctAcquisition(allSymbols, FreqCorr, prefixEnergy, 0))
++                FreqCorr = DSPCOMPLEX(0, 0);
++        }
++
+         std::vector<complexf> prs;
+         if (rro.decodeTII) {
+             prs.resize(T_u);
+-            std::copy(ofdmBuffer.begin(), ofdmBuffer.begin() + T_u, prs.begin());
++            std::copy(allSymbols[0].begin(), allSymbols[0].begin() + T_u, prs.begin());
+         }
+ 
+         //  Here we look only at the PRS when we need a coarse
+@@ -400,8 +472,12 @@ SyncOnPhase:
+             }
+ 
+             coarseSyncCounter++;
+-            int correction = processPRS(ofdmBuffer.data(), rro.freqsyncMethod);
+-            if (correction != 100) {
++            int correction = processPRS(allSymbols[0].data(), rro.freqsyncMethod);
++            if (acquiring && correction != 100 && correction != 0 &&
++                    abs(coarseCorrector + correction * params.carrierDiff) <= kHz(35)) {
++                correctAcquisition(allSymbols, DSPCOMPLEX(1, 0), 1, correction);
++            }
++            else if (correction != 100) {
+                 coarseCorrector += correction * params.carrierDiff;
+                 if (abs (coarseCorrector) > kHz(35))
+                     coarseCorrector = 0;
+@@ -417,9 +493,7 @@ SyncOnPhase:
+             lastValidCoarseCorrector = coarseCorrector;
+         }
+ 
+-        allSymbols.resize(params.L);
+-        allSymbols[0] = move(ofdmBuffer);
+-        ofdmBuffer.resize(params.L * params.T_s);
++        acquiring = false;
+ 
+         /**
+          * after symbol 0, we will just read in the other (params.L - 1) symbols
+@@ -432,18 +506,18 @@ SyncOnPhase:
+          * phase difference between the samples in the cyclic prefix and the
+          * corresponding samples in the datapart.
+          */
+-        DSPCOMPLEX FreqCorr = DSPCOMPLEX(0, 0);
+-        for (int sym = 1; sym < params.L; sym ++) {
+-            auto& buf = allSymbols[sym];
+-            buf.resize(T_s);
+-            getSamples(buf.data(), T_s, coarseCorrector + fineCorrector);
+-            for (int i = T_u; i < T_s; i ++)
+-                FreqCorr += buf[i] * conj(buf[i - T_u]);
++        // Hand over the FIC and then every CIF as soon as it is complete. Waiting
++        // for the whole 96 ms frame delayed each of them by up to 72 ms.
++        int pushed = 0;
++        for (int sym = 0; sym < params.L; sym ++) {
++            if (sym >= nextSymbol)
++                readSymbol(sym);
++            if (sym == 3 || (sym > 3 && (sym - 3) % 18 == 0) || sym == params.L - 1) {
++                ofdmDecoder.pushSymbols(allSymbols, pushed, sym + 1);
++                pushed = sym + 1;
++            }
+         }
+ 
+-        PROFILE(PushAllSymbols);
+-        ofdmDecoder.pushAllSymbols(move(allSymbols));
+-
+         //NewOffset:
+         /// we integrate the newly found frequency error with the
+         /// existing frequency error.
+@@ -489,6 +563,13 @@ SyncOnPhase:
+         PROFILE_FRAME_DECODED();
+         goto SyncOnPhase;
+     }
++    catch (const Discontinuity&) {
++        std::clog << "ofdm-processor: input resumed" << std::endl;
++        ofdmDecoder.pushDiscontinuity();
++        ofdmBuffer.resize(params.T_u);
++        bufferContent = 0;
++        goto resume;
++    }
+     catch (const NotRunningAnymore&) {
+         std::clog << "OFDM-processor: closing down" << std::endl;
+     }
+diff --git a/src/backend/ofdm-processor.h b/src/backend/ofdm-processor.h
+index 5a85928..42e9047 100644
+--- a/src/backend/ofdm-processor.h
++++ b/src/backend/ofdm-processor.h
+@@ -89,6 +89,12 @@ class OFDMProcessor
+         int32_t T_F;
+         int32_t coarseSyncCounter = 0;
+ 
++        /* Prefix symbols buffered to measure the carrier offset before the
++         * first frame after (re)synchronization is decoded. */
++        static constexpr int acquisitionSymbols = 8;
++        bool correctAcquisition(std::vector<std::vector<DSPCOMPLEX> >& symbols,
++                DSPCOMPLEX correlation, float energy, int coarseCarriers);
++
+         std::vector<DSPCOMPLEX> oscillatorTable;
+ 
+         int32_t localPhase = 0;
+diff --git a/src/backend/radio-controller.h b/src/backend/radio-controller.h
+index 9b6e29d..61f814c 100644
+--- a/src/backend/radio-controller.h
++++ b/src/backend/radio-controller.h
+@@ -202,6 +202,9 @@ public:
+     virtual int32_t getSamples(DSPCOMPLEX* buffer, int32_t size) = 0;
+     virtual std::vector<DSPCOMPLEX> getSpectrumSamples(int size) = 0;
+     virtual int32_t getSamplesToRead(void) = 0;
++    /* True once after the sample stream was interrupted (tuner moved away and
++     * came back). The receiver then resynchronizes but keeps the ensemble. */
++    virtual bool takeDiscontinuity(void) { return false; }
+     virtual float setGain(int gain) = 0;
+     virtual float getGain(void) const = 0;
+     virtual int getGainCount(void) = 0;
+diff --git a/src/backend/radio-receiver.h b/src/backend/radio-receiver.h
+index 9223415..86eba3f 100644
+--- a/src/backend/radio-receiver.h
++++ b/src/backend/radio-receiver.h
+@@ -81,6 +81,7 @@ class RadioReceiver {
+         bool addServiceToDecode(ProgrammeHandlerInterface& handler,
+                 const std::string& dumpFileName, const Service& s, bool decodeAudio);
+ 
++        void expectService(uint32_t sId) { ficHandler.fibProcessor.expectService(sId); }
+         bool setServiceDecodeAudio(const Service& s, bool decodeAudio);
+         bool setServiceMOTAppType(const Service& s, int appType);
+ 
+diff --git a/src/backend/subchannel_sink.h b/src/backend/subchannel_sink.h
+index 4800da6..49262a1 100644
+--- a/src/backend/subchannel_sink.h
++++ b/src/backend/subchannel_sink.h
+@@ -87,6 +87,7 @@ public:
+ 
+ 	virtual void Feed(const uint8_t *data, size_t len) = 0;
+ 	virtual void SetDecodeAudio(bool /*enabled*/) {}
++	virtual void Reset() {}
+ 	std::string GetUntouchedStreamFileExtension() {return untouched_stream_file_extension;}
+ 	void AddUntouchedStreamConsumer(UntouchedStreamConsumer* consumer) {
+ 		std::lock_guard<std::mutex> lock(uscs_mutex);

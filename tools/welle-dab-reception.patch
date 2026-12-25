@@ -1,0 +1,212 @@
+diff --git a/src/backend/dabplus_decoder.cpp b/src/backend/dabplus_decoder.cpp
+index 838a91d..9a71790 100644
+--- a/src/backend/dabplus_decoder.cpp
++++ b/src/backend/dabplus_decoder.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dabplus_decoder.h"
++#include <cstdlib>
+ 
+ 
+ // --- SuperframeFilter -----------------------------------------------------------------
+@@ -413,6 +414,7 @@ AACDecoder::AACDecoder(std::string decoder_name, SubchannelSinkObserver* observe
+ // --- AACDecoderFAAD2 -----------------------------------------------------------------
+ AACDecoderFAAD2::AACDecoderFAAD2(SubchannelSinkObserver* observer, SuperframeFormat sf_format, bool float32) : AACDecoder("FAAD2", observer, sf_format) {
+ 	this->float32 = float32;
++	au_length_ms = sf_format.GetAULengthMs();
+ 
+ 	// ensure features
+ 	unsigned long cap = NeAACDecGetCapabilities();
+@@ -441,7 +443,9 @@ AACDecoderFAAD2::AACDecoderFAAD2(SubchannelSinkObserver* observer, SuperframeFor
+ 	if(init_result != 0)
+ 		throw std::runtime_error("AACDecoderFAAD2: error while NeAACDecInit2: " + std::string(NeAACDecGetErrorMessage(-init_result)));
+ 
+-	observer->StartAudio(output_sr, output_ch, float32);
++	if (std::getenv("MEMRE_DAB_STATS"))
++		std::fprintf(stderr, "DAB_PCM rate=%lu channels=%u au_ms=%zu faad_init=1\n",
++		    output_sr, unsigned(output_ch), au_length_ms);
+ }
+ 
+ AACDecoderFAAD2::~AACDecoderFAAD2() {
+@@ -449,17 +453,32 @@ AACDecoderFAAD2::~AACDecoderFAAD2() {
+ }
+ 
+ void AACDecoderFAAD2::DecodeFrame(uint8_t *data, size_t len) {
+-	// decode audio
+ 	uint8_t* output_frame = (uint8_t*) NeAACDecDecode(handle, &dec_frameinfo, data, len);
+-    observer->ACCFrameError(dec_frameinfo.error);
+-
+-	// abort, if no output at all
+-	if(dec_frameinfo.bytesconsumed == 0 && dec_frameinfo.samples == 0)
++	if (dec_frameinfo.error) {
++		observer->ACCFrameError(dec_frameinfo.error);
+ 		return;
+-
+-	if(dec_frameinfo.bytesconsumed != len)
+-		throw std::runtime_error("AACDecoderFAAD2: NeAACDecDecode did not consume all bytes");
+-
++	}
++	// FAAD can consume the first AU without producing PCM while priming.
++	if (!dec_frameinfo.samples) {
++		observer->ACCFrameError(0);
++		return;
++	}
++	const auto rate = dec_frameinfo.samplerate;
++	const auto channels = dec_frameinfo.channels;
++	if (!output_frame || dec_frameinfo.bytesconsumed != len || (channels != 1 && channels != 2) ||
++	    !rate || dec_frameinfo.samples * 1000 != rate * channels * au_length_ms) {
++		observer->ACCFrameError(255);
++		return;
++	}
++	if (current_rate != rate || current_channels != channels) {
++		current_rate = rate;
++		current_channels = channels;
++		observer->StartAudio(rate, channels, float32);
++		if (std::getenv("MEMRE_DAB_STATS"))
++			std::fprintf(stderr, "DAB_PCM rate=%lu channels=%u samples=%lu au_ms=%zu new_audio=1\n",
++			    rate, unsigned(channels), dec_frameinfo.samples, au_length_ms);
++	}
++	observer->ACCFrameError(0);
+ 	observer->PutAudio(output_frame, dec_frameinfo.samples * (float32 ? 4 : 2));
+ }
+ #endif
+diff --git a/src/backend/dabplus_decoder.h b/src/backend/dabplus_decoder.h
+index 01268a6..8c8acf6 100644
+--- a/src/backend/dabplus_decoder.h
++++ b/src/backend/dabplus_decoder.h
+@@ -104,6 +104,9 @@ public:
+ class AACDecoderFAAD2 : public AACDecoder {
+ private:
+ 	bool float32;
++	size_t au_length_ms;
++	unsigned long current_rate = 0;
++	unsigned char current_channels = 0;
+ 	NeAACDecHandle handle;
+ 	NeAACDecFrameInfo dec_frameinfo;
+ public:
+diff --git a/src/backend/decoder_adapter.cpp b/src/backend/decoder_adapter.cpp
+index a06046d..75402d0 100644
+--- a/src/backend/decoder_adapter.cpp
++++ b/src/backend/decoder_adapter.cpp
+@@ -128,11 +128,13 @@ void DecoderAdapter::AudioError(const std::string &hint)
+ {
+     (void)hint;
+     frameErrorCounter++;
++    myInterface.onAudioDiscontinuity();
+ }
+ 
+ void DecoderAdapter::ACCFrameError(const unsigned char error)
+ {
+     myInterface.onAacErrors(error);
++    if (error) myInterface.onAudioDiscontinuity();
+ }
+ 
+ void DecoderAdapter::FECInfo(int total_corr_count, bool uncorr_errors)
+diff --git a/src/backend/ofdm-decoder.cpp b/src/backend/ofdm-decoder.cpp
+index ff8793f..10e0444 100644
+--- a/src/backend/ofdm-decoder.cpp
++++ b/src/backend/ofdm-decoder.cpp
+@@ -153,7 +153,7 @@ void OfdmDecoder::processPRS()
+      * within the signal region and bits outside.
+      * It is just an indication
+      */
+-    snr = 0.7 * snr + 0.3 * get_snr(fft_buffer, 1);
++    snr = 0.7 * snr + 0.3 * get_snr(fft_buffer);
+     if (++snrCount > 10) {
+         radioInterface.onSNR(snr);
+         snrCount = 0;
+@@ -237,50 +237,24 @@ void OfdmDecoder::decodeDataSymbol(int32_t sym_ix)
+  * method:  0 Jans method. This method are originally developed by Jan and is not working if neighbor channels are used because it uses occupied bins for the noise calculation
+  *          1 New method. This method is working also if neighbor channels are used
+  */
+-int16_t OfdmDecoder::get_snr(DSPCOMPLEX *v, uint8_t method)
++float OfdmDecoder::get_snr(const DSPCOMPLEX* bins)
+ {
+-    int16_t i;
+-    DSPFLOAT    noise   = 0;
+-    DSPFLOAT    signal  = 0;
+-    const auto T_u = params.T_u;
+-    const auto K = params.K;
+-    int16_t low = T_u / 2 -  K / 2;
+-    int16_t high    = low + K;
+-
+-    if(method)
+-    {
+-        for (i = 70; i < low - 20; i ++) // low - 90 samples
+-            noise += abs (v[(T_u / 2 + i) % T_u]);
+-
+-        for (i = high + 20; i < high + 120; i ++) // 100 samples
+-            noise += abs (v[(T_u / 2 + i) % T_u]);
+-
+-        noise   /= (low - 90 + 100);
+-        for (i = T_u / 2 - K / 4;  i < T_u / 2 + K / 4; i ++)
+-            signal += abs (v[(T_u / 2 + i) % T_u]);
+-
+-        const auto dB_signal_new = get_db_over_256(signal / (K / 2));
+-        const auto dB_noise_new = get_db_over_256(noise);
+-        const auto snr_new = dB_signal_new - dB_noise_new;
+-        return  snr_new;
++    const int half = params.T_u / 2;
++    const int edge = params.K / 2;
++    double occupied = 0;
++    double guard = 0;
++    for (int i = 1; i <= edge; ++i) {
++        occupied += std::norm(bins[i]) + std::norm(bins[params.T_u - i]);
+     }
+-    else
+-    {
+-        noise   = 0;
+-        signal  = 0;
+-        for (i = 10; i < low - 20; i ++)
+-            noise += abs (v[(T_u / 2 + i) % T_u]);
+-
+-        for (i = high + 20; i < T_u - 10; i ++)
+-            noise += abs (v[(T_u / 2 + i) % T_u]);
+-
+-        noise   /= (low - 30 + T_u - high - 30);
+-        for (i = T_u / 2 - K / 4;  i < T_u / 2 + K / 4; i ++)
+-            signal += abs (v[(T_u / 2 + i) % T_u]);
+-
+-        const auto dB_signal_old = get_db_over_256(signal / (K / 2));
+-        const auto dB_noise_old = get_db_over_256(noise);
+-        const auto snr_old = dB_signal_old - dB_noise_old;
+-        return  snr_old;
++    // Skip the OFDM shoulders and the receiver's outer filter transition.
++    const int first = edge + std::max(1, 24 * half / 1024);
++    const int end = half - std::max(1, 96 * half / 1024);
++    if (end <= first) return 0;
++    for (int i = first; i < end; ++i) {
++        guard += std::norm(bins[i]) + std::norm(bins[params.T_u - i]);
+     }
++    const double noise = guard / (2 * (end - first));
++    if (noise <= 0) return 0;
++    const double signal = occupied / (2 * edge) - noise;
++    return 10 * std::log10(std::max(0.001, signal / noise));
+ }
+diff --git a/src/backend/ofdm-decoder.h b/src/backend/ofdm-decoder.h
+index 5be96b4..3ca6443 100644
+--- a/src/backend/ofdm-decoder.h
++++ b/src/backend/ofdm-decoder.h
+@@ -50,7 +50,7 @@ class OfdmDecoder
+         void    pushAllSymbols(std::vector<std::vector<DSPCOMPLEX> >&& sym);
+         void    reset();
+     private:
+-        int16_t get_snr(DSPCOMPLEX *, uint8_t method);
++        float get_snr(const DSPCOMPLEX* bins);
+ 
+         const DABParams& params;
+         RadioControllerInterface& radioInterface;
+diff --git a/src/backend/radio-controller.h b/src/backend/radio-controller.h
+index 22be22d..e1193ae 100644
+--- a/src/backend/radio-controller.h
++++ b/src/backend/radio-controller.h
+@@ -162,6 +162,8 @@ class ProgrammeHandlerInterface {
+         /* (DAB+ only) Audio Decoder error */
+         virtual void onAacErrors(int aacErrors) = 0;
+ 
++        virtual void onAudioDiscontinuity() {}
++
+         /* A new Dynamic Label was decoded.
+          * label is utf-8 encoded. */
+         virtual void onNewDynamicLabel(const std::string& label) = 0;

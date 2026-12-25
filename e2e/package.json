@@ -1,0 +1,13 @@
+{
+  "name": "memre-radio-e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "shots": "SHOTS=1 playwright test screenshots",
+    "refresh-bin": "mkdir -p .bin && cp ../backend/target/release/memre-radio .bin/"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0"
+  }
+}

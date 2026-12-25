@@ -1,0 +1,153 @@
+/* ==========================================================================
+   memre-radio · Merkezi Tasarım Belirteçleri (Design Tokens)
+   Tek kaynak: renk, yüzey, kenarlık, boşluk (4/8 px ızgarası), tipografi,
+   köşe yarıçapı, gölge, bulanıklık ve dokunma hedefi ölçüleri.
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* --- Renk interpolation (Modern Web Guidance · visual-effects) --- */
+  --in-oklab: ;
+  --in-oklch: ;
+
+  /* --- Yüzeyler: derin antrasit-obsidiyen kokpit tabanı --- */
+  --surface-canvas: #05070b;
+  --surface-base: #090d14;
+  --surface-raised: #101621;
+  --surface-recessed: rgb(3 5 9 / 0.56);
+  --surface-glass: rgb(14 19 29 / 0.72);
+  --surface-glass-strong: rgb(11 15 24 / 0.9);
+  --surface-deck: rgb(12 17 26 / 0.76);
+  --surface-interactive: rgb(255 255 255 / 0.045);
+  --surface-interactive-hover: rgb(255 255 255 / 0.085);
+  --surface-interactive-active: rgb(255 255 255 / 0.13);
+
+  /* --- Kenarlıklar: ince işlenmiş cam/alüminyum çizgileri --- */
+  --border-hairline: rgb(255 255 255 / 0.075);
+  --border-subtle: rgb(255 255 255 / 0.125);
+  --border-strong: rgb(255 255 255 / 0.24);
+  --border-sheen: rgb(255 255 255 / 0.16);
+
+  /* --- Metin hiyerarşisi (WCAG AA+ yüksek kontrast) --- */
+  --ink-primary: #f2f5f9;
+  --ink-secondary: rgb(226 233 244 / 0.74);
+  --ink-tertiary: rgb(203 213 228 / 0.66);
+  --ink-muted: rgb(203 213 228 / 0.34);
+
+  /* --- Ölçülü vurgu: yalnızca etkin durum ve odak için --- */
+  --accent-primary: #38b6ff;
+  --accent-bright: #7dd3fc;
+  --accent-soft: rgb(56 182 255 / 0.14);
+  --accent-soft-strong: rgb(56 182 255 / 0.22);
+  --accent-border: rgb(56 182 255 / 0.52);
+  --accent-glow: rgb(56 182 255 / 0.28);
+
+  /* --- Anlamsal durum renkleri (asla süs için kullanılmaz) --- */
+  --status-ok: #34d399;
+  --status-warn: #f59e0b;
+  --status-danger: #f43f5e;
+  --status-danger-bg: rgb(76 12 24 / 0.88);
+  --status-warn-bg: rgb(69 39 8 / 0.42);
+
+  /* --- İstasyon ortam ışığı konumu (dikeyde merkez, yatayda karusel arkası) --- */
+  --ambient-origin-x: 50%;
+  --ambient-origin-y: 34%;
+
+  /* --- İstasyon ortam rengi (JS tarafından güncellenir) --- */
+  --amb-a: #0c4a6e;
+  --amb-b: #38b6ff;
+
+  /* --- 4/8 px boşluk ızgarası --- */
+  --space-1: 0.25rem; /* 4px */
+  --space-2: 0.5rem; /* 8px */
+  --space-3: 0.75rem; /* 12px */
+  --space-4: 1rem; /* 16px */
+  --space-5: 1.25rem; /* 20px */
+  --space-6: 1.5rem; /* 24px */
+  --space-8: 2rem; /* 32px */
+
+  /* --- Köşe yarıçapları (bileşen katmanına göre bilinçli ayrım) --- */
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-xl: 26px;
+  --radius-pill: 9999px;
+
+  /* --- Tipografi ölçeği (WCAG 1.4.4: max <= 2.5x min) --- */
+  --font-sans: 'Manrope', ui-sans-serif, -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --text-display: clamp(1.875rem, 1.3rem + 2.4vw, 3.375rem);
+  --text-freq: clamp(1.5rem, 1.12rem + 1.35vw, 2.375rem);
+  --text-title: clamp(1.125rem, 1rem + 0.35vw, 1.375rem);
+  --text-body: 0.9375rem; /* 15px */
+  --text-sm: 0.8125rem; /* 13px */
+  --text-xs: 0.75rem; /* 12px */
+
+  /* --- Katman gölgeleri (çok katmanlı gerçekçi derinlik) --- */
+  --shadow-card:
+    0 24px 48px -18px rgb(0 0 0 / 0.86),
+    0 8px 20px -8px rgb(0 0 0 / 0.62);
+  --shadow-deck:
+    inset 0 1px 0 var(--border-sheen),
+    0 20px 44px -20px rgb(0 0 0 / 0.88);
+  --shadow-sheet:
+    inset 0 1px 0 var(--border-sheen),
+    0 28px 64px -20px rgb(0 0 0 / 0.92);
+  --shadow-focus-accent: 0 0 18px -4px var(--accent-glow);
+
+  /* --- Safari GPU dostu cam bulanıklığı --- */
+  --blur-glass: 14px;
+  --blur-sheet: 18px;
+
+  /* --- Dokunma hedefi (Apple HIG 44pt / WCAG 2.5.5) --- */
+  --touch-min: 44px;
+
+  /* --- Geçiş süreleri --- */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.3, 1.36, 0.5, 1);
+  --dur-press: 480ms;
+  --dur-fast: 150ms;
+  --dur-normal: 240ms;
+  --dur-ambient: 900ms;
+
+  /* --- Safe-area kısayolları --- */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
+@supports (background: linear-gradient(in oklab, white, black)) {
+  :root {
+    --in-oklab: in oklab;
+    --in-oklch: in oklch;
+  }
+}
+
+/* Kartlarla aynı yay ailesi, basma tepkisi için CSS'te. Desteklenmezse yukarıdaki bezier kalır. */
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    --ease-spring: linear(0, 0.055, 0.184, 0.345, 0.508, 0.657, 0.781, 0.878, 0.949, 0.997, 1.026, 1.041, 1.046, 1.044, 1.039, 1.031, 1.024, 1.017, 1.011, 1.006, 1.003, 1, 0.999, 0.998, 1);
+  }
+}
+
+@media (orientation: landscape) and (min-width: 640px) {
+  :root {
+    --ambient-origin-x: 66%;
+    --ambient-origin-y: 44%;
+  }
+}
+
+/* Ortam renkleri yumuşakça geçiş yapsın; inherits: false ile yalnızca kullanan öğeler yeniden hesaplanır. */
+@property --amb-a {
+  syntax: '<color>';
+  inherits: false;
+  initial-value: #0c4a6e;
+}
+
+@property --amb-b {
+  syntax: '<color>';
+  inherits: false;
+  initial-value: #38b6ff;
+}

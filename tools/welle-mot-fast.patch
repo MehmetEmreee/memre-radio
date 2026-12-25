@@ -1,0 +1,673 @@
+diff --git a/src/backend/dab-audio.cpp b/src/backend/dab-audio.cpp
+index 5305aae..2e4fd56 100644
+--- a/src/backend/dab-audio.cpp
++++ b/src/backend/dab-audio.cpp
+@@ -49,7 +49,8 @@ DabAudio::DabAudio(
+         int16_t bitRate,
+         ProtectionSettings protection,
+         ProgrammeHandlerInterface& phi,
+-        const std::string& dumpFileName) :
++        const std::string& dumpFileName,
++        bool decodeAudio) :
+     myProgrammeHandler(phi),
+     mscBuffer(64 * 32768),
+     dumpFileName(dumpFileName)
+@@ -76,12 +77,24 @@ DabAudio::DabAudio(
+     }
+ 
+     our_dabProcessor = make_unique<DecoderAdapter>(
+-            myProgrammeHandler, bitRate, dabModus, dumpFileName);
++            myProgrammeHandler, bitRate, dabModus, dumpFileName, decodeAudio);
+ 
+     running = true;
+     ourThread = std::thread(&DabAudio::run, this);
+ }
+ 
++void DabAudio::setDecodeAudio(bool enabled)
++{
++    if (our_dabProcessor)
++        our_dabProcessor->setDecodeAudio(enabled);
++}
++
++void DabAudio::setMOTAppType(int appType)
++{
++    if (our_dabProcessor)
++        our_dabProcessor->setMOTAppType(appType);
++}
++
+ DabAudio::~DabAudio()
+ {
+     running = false;
+diff --git a/src/backend/dab-audio.h b/src/backend/dab-audio.h
+index cceb86e..290a24e 100644
+--- a/src/backend/dab-audio.h
++++ b/src/backend/dab-audio.h
+@@ -48,12 +48,15 @@ class DabAudio : public DabVirtual
+                   int16_t bitRate,
+                   ProtectionSettings protection,
+                   ProgrammeHandlerInterface& phi,
+-                  const std::string& dumpFileName);
++                  const std::string& dumpFileName,
++                  bool decodeAudio = true);
+         virtual ~DabAudio(void);
+         DabAudio(const DabAudio&) = delete;
+         DabAudio& operator=(const DabAudio&) = delete;
+ 
+         int32_t process(const softbit_t *v, int16_t cnt);
++        void setDecodeAudio(bool enabled) override;
++        void setMOTAppType(int appType) override;
+ 
+     protected:
+         ProgrammeHandlerInterface& myProgrammeHandler;
+diff --git a/src/backend/dab-processor.h b/src/backend/dab-processor.h
+index db187cc..f8b1731 100644
+--- a/src/backend/dab-processor.h
++++ b/src/backend/dab-processor.h
+@@ -32,6 +32,8 @@ class DabProcessor {
+     public:
+         virtual ~DabProcessor() = default;
+         virtual void addtoFrame(uint8_t *) = 0;
++        virtual void setDecodeAudio(bool) {}
++        virtual void setMOTAppType(int) {}
+ };
+ 
+ #endif
+diff --git a/src/backend/dab-virtual.h b/src/backend/dab-virtual.h
+index 04b39e8..dec5f4b 100644
+--- a/src/backend/dab-virtual.h
++++ b/src/backend/dab-virtual.h
+@@ -31,6 +31,8 @@ class DabVirtual {
+     public:
+         virtual ~DabVirtual() {}
+         virtual int32_t process(const softbit_t *v, int16_t cnt) = 0;
++        virtual void setDecodeAudio(bool) {}
++        virtual void setMOTAppType(int) {}
+ };
+ #endif
+ 
+diff --git a/src/backend/dabplus_decoder.cpp b/src/backend/dabplus_decoder.cpp
+index 9a71790..9526def 100644
+--- a/src/backend/dabplus_decoder.cpp
++++ b/src/backend/dabplus_decoder.cpp
+@@ -21,8 +21,7 @@
+ 
+ 
+ // --- SuperframeFilter -----------------------------------------------------------------
+-SuperframeFilter::SuperframeFilter(SubchannelSinkObserver* observer, bool decode_audio, bool enable_float32) : SubchannelSink(observer, "aac") {
+-	this->decode_audio = decode_audio;
++SuperframeFilter::SuperframeFilter(SubchannelSinkObserver* observer, bool decode_audio, bool enable_float32) : SubchannelSink(observer, "aac"), decode_audio(decode_audio) {
+ 	this->enable_float32 = enable_float32;
+ 
+ 	aac_dec = nullptr;
+@@ -119,6 +118,19 @@ void SuperframeFilter::Feed(const uint8_t *data, size_t len) {
+ 		ProcessFormat();
+ 	}
+ 
++	const bool want_audio = decode_audio.load(std::memory_order_relaxed);
++	if(want_audio && !aac_dec) {
++#ifdef DABLIN_AAC_FAAD2
++		aac_dec = new AACDecoderFAAD2(observer, sf_format, enable_float32);
++#endif
++#ifdef DABLIN_AAC_FDKAAC
++		aac_dec = new AACDecoderFDKAAC(observer, sf_format);
++#endif
++	} else if(!want_audio && aac_dec) {
++		delete aac_dec;
++		aac_dec = nullptr;
++	}
++
+ 	// decode frames
+ 	for(int i = 0; i < num_aus; i++) {
+ 		uint8_t *au_data = sf + au_start[i];
+@@ -243,14 +255,18 @@ void SuperframeFilter::ProcessFormat() {
+ 	format.bitrate_kbps = sf_len / 120 * 8;
+ 	observer->FormatChange(format);
+ 
+-	if(decode_audio) {
++	if(decode_audio.load(std::memory_order_relaxed)) {
+ 		delete aac_dec;
++		aac_dec = nullptr;
+ #ifdef DABLIN_AAC_FAAD2
+ 		aac_dec = new AACDecoderFAAD2(observer, sf_format, enable_float32);
+ #endif
+ #ifdef DABLIN_AAC_FDKAAC
+ 		aac_dec = new AACDecoderFDKAAC(observer, sf_format);
+ #endif
++	} else if(aac_dec) {
++		delete aac_dec;
++		aac_dec = nullptr;
+ 	}
+ }
+ 
+diff --git a/src/backend/dabplus_decoder.h b/src/backend/dabplus_decoder.h
+index 8c8acf6..b3c4d50 100644
+--- a/src/backend/dabplus_decoder.h
++++ b/src/backend/dabplus_decoder.h
+@@ -24,6 +24,7 @@
+ #include <stdio.h>
+ #include <stdexcept>
+ #include <string>
++#include <atomic>
+ 
+ #if !(defined(DABLIN_AAC_FAAD2) ^ defined(DABLIN_AAC_FDKAAC))
+ #error "You must select a AAC decoder by defining either DABLIN_AAC_FAAD2 or DABLIN_AAC_FDKAAC!"
+@@ -137,7 +138,7 @@ public:
+ // --- SuperframeFilter -----------------------------------------------------------------
+ class SuperframeFilter : public SubchannelSink {
+ private:
+-	bool decode_audio;
++	std::atomic<bool> decode_audio;
+ 	bool enable_float32;
+ 
+ 	RSDecoder rs_dec;
+@@ -169,6 +170,7 @@ public:
+ 	~SuperframeFilter();
+ 
+ 	void Feed(const uint8_t *data, size_t len);
++	void SetDecodeAudio(bool enabled) override { decode_audio.store(enabled, std::memory_order_relaxed); }
+ };
+ 
+ 
+diff --git a/src/backend/decoder_adapter.cpp b/src/backend/decoder_adapter.cpp
+index 75402d0..3f90adb 100644
+--- a/src/backend/decoder_adapter.cpp
++++ b/src/backend/decoder_adapter.cpp
+@@ -27,7 +27,7 @@
+ #include <vector>
+ #include "decoder_adapter.h"
+ 
+-DecoderAdapter::DecoderAdapter(ProgrammeHandlerInterface &mr, int16_t bitRate, AudioServiceComponentType &dabModus, const std::string &dumpFileName):
++DecoderAdapter::DecoderAdapter(ProgrammeHandlerInterface &mr, int16_t bitRate, AudioServiceComponentType &dabModus, const std::string &dumpFileName, bool decodeAudio):
+     bitRate(bitRate),
+     myInterface(mr),
+     padDecoder(this, true)
+@@ -35,7 +35,7 @@ DecoderAdapter::DecoderAdapter(ProgrammeHandlerInterface &mr, int16_t bitRate, A
+     if (dabModus == AudioServiceComponentType::DAB)
+         decoder = std::make_unique<MP2Decoder>(this, false);
+     else if (dabModus == AudioServiceComponentType::DABPlus)
+-        decoder = std::make_unique<SuperframeFilter>(this, true, false);
++        decoder = std::make_unique<SuperframeFilter>(this, decodeAudio, false);
+     else
+         throw std::runtime_error("DecoderAdapter: Unknown service component");
+ 
+@@ -171,6 +171,28 @@ void DecoderAdapter::PADChangeSlide(const MOT_FILE &slide)
+     myInterface.onMOT(mot_file);
+ }
+ 
++void DecoderAdapter::setDecodeAudio(bool enabled)
++{
++    if (decoder)
++        decoder->SetDecodeAudio(enabled);
++}
++
++void DecoderAdapter::setMOTAppType(int appType)
++{
++    padDecoder.SetMOTAppType(appType);
++}
++
++void DecoderAdapter::PADMOTProgress(const MOTProgress &progress)
++{
++    myInterface.onMOTProgress(
++        progress.transport_id,
++        progress.seg_number,
++        progress.last_seg,
++        progress.is_header,
++        progress.body_received,
++        progress.body_size);
++}
++
+ void DecoderAdapter::PADLengthError(size_t announced_xpad_len, size_t xpad_len)
+ {
+     myInterface.onPADLengthError(announced_xpad_len, xpad_len);
+diff --git a/src/backend/decoder_adapter.h b/src/backend/decoder_adapter.h
+index 00c8118..f4eb517 100644
+--- a/src/backend/decoder_adapter.h
++++ b/src/backend/decoder_adapter.h
+@@ -44,9 +44,12 @@ class DecoderAdapter: public DabProcessor, public SubchannelSinkObserver, public
+         DecoderAdapter(ProgrammeHandlerInterface& mr,
+                      int16_t bitRate,
+                      AudioServiceComponentType &dabModus,
+-                     const std::string& dumpFileName);
++                     const std::string& dumpFileName,
++                     bool decodeAudio = true);
+ 
+         virtual void addtoFrame(uint8_t *v);
++        void setDecodeAudio(bool enabled) override;
++        void setMOTAppType(int appType) override;
+ 
+         // SubchannelSinkObserver impl
+         virtual void FormatChange(const AUDIO_SERVICE_FORMAT& /*format*/);
+@@ -60,6 +63,7 @@ class DecoderAdapter: public DabProcessor, public SubchannelSinkObserver, public
+         // PADDecoderObserver impl
+         virtual void PADChangeDynamicLabel(const DL_STATE& dl);
+         virtual void PADChangeSlide(const MOT_FILE& slide);
++        virtual void PADMOTProgress(const MOTProgress& progress);
+         virtual void PADLengthError(size_t announced_xpad_len, size_t xpad_len);
+ 
+     private:
+diff --git a/src/backend/mot_manager.cpp b/src/backend/mot_manager.cpp
+index 9cc3c48..6fcf7e2 100644
+--- a/src/backend/mot_manager.cpp
++++ b/src/backend/mot_manager.cpp
+@@ -16,6 +16,8 @@
+     along with this program.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <algorithm>
++#include <ctime>
+ #include <string>
+ #include <iostream>
+ #include "mot_manager.h"
+@@ -145,12 +147,31 @@ bool MOTObject::ParseCheckHeader(MOT_FILE& target_file) {
+         case 0x04:	// ExpireTime
+             file.expire_time = data[offset]; // TODO not tested
+             break;
+-		case 0x05:	// TriggerTime
++		case 0x05:	// TriggerTime (ETSI EN 301 234 §6.2.4)
+ 			if(data_len < 4)
+ 				return false;
+-			// TODO: not only distinguish between Now or not
+-			file.trigger_time_now = !(data[offset] & 0x80);
+-//			fprintf(stderr, "TriggerTime: %s\n", file.trigger_time_now ? "Now" : "(not Now)");
++			if(!(data[offset] & 0x80)) {
++				file.trigger_time_now = true;
++			} else {
++				const uint32_t mjd = ((uint32_t(data[offset] & 0x7F)) << 10) |
++				                     (uint32_t(data[offset + 1]) << 2) |
++				                     (uint32_t(data[offset + 2]) >> 6);
++				const bool utc_long = (data[offset + 2] & 0x08) != 0;
++				const uint32_t hours = ((uint32_t(data[offset + 2] & 0x07)) << 2) |
++				                       (uint32_t(data[offset + 3]) >> 6);
++				const uint32_t minutes = uint32_t(data[offset + 3] & 0x3F);
++				const uint32_t seconds = (utc_long && data_len >= 6) ? (uint32_t(data[offset + 4]) >> 2) : 0;
++				if(mjd >= 40587 && hours < 24 && minutes < 60 && seconds < 60) {
++					const int64_t trigger_utc = (int64_t(mjd) - 40587) * 86400LL +
++					                            int64_t(hours) * 3600LL +
++					                            int64_t(minutes) * 60LL +
++					                            int64_t(seconds);
++					const int64_t now_utc = int64_t(std::time(nullptr));
++					file.trigger_time_now = trigger_utc <= now_utc + 2;
++				} else {
++					file.trigger_time_now = false;
++				}
++			}
+ 			break;
+ 		case 0x0C:	// ContentName
+ 			if(data_len == 0)
+@@ -195,11 +216,9 @@ bool MOTObject::IsToBeShown() {
+ 
+ 	// try to process finished header
+ 	if(header.IsFinished()) {
+-		// parse/check MOT header
+-		bool result = ParseCheckHeader(result_file);
++		// parse/check MOT header (ignore repeated identical non-update headers)
++		ParseCheckHeader(result_file);
+ 		header.Reset();	// allow for header updates
+-		if(!result)
+-			return false;
+ 	}
+ 
+ 	// abort, if incomplete/not yet triggered
+@@ -224,8 +243,11 @@ MOTManager::MOTManager() {
+ }
+ 
+ void MOTManager::Reset() {
+-	object = MOTObject();
+-	current_transport_id = -1;
++	objects.clear();
++	lru.clear();
++	shown_file = MOT_FILE();
++	last_progress = MOTProgress();
++	has_progress = false;
+ }
+ 
+ bool MOTManager::ParseCheckDataGroupHeader(const std::vector<uint8_t>& dg, size_t& offset, int& dg_type) {
+@@ -311,18 +333,37 @@ bool MOTManager::HandleMOTDataGroup(const std::vector<uint8_t>& dg) {
+ 		return false;
+ 
+ 
+-	// add segment to MOT object (reset if necessary)
+-	if(current_transport_id != transport_id) {
+-		current_transport_id = transport_id;
+-		object = MOTObject();
++	// add segment to MOT object (preserve concurrent/interleaved transport IDs via LRU)
++	auto it = objects.find(transport_id);
++	if(it == objects.end()) {
++		if(objects.size() >= MAX_TRACKED_OBJECTS && !lru.empty()) {
++			objects.erase(lru.back());
++			lru.pop_back();
++		}
++		it = objects.emplace(transport_id, MOTObject()).first;
++	} else {
++		lru.remove(transport_id);
+ 	}
+-	object.AddSeg(dg_type == 3, seg_number, last_seg, &dg[offset], seg_size);
++	lru.push_front(transport_id);
+ 
+-	// check if object shall be shown
+-	bool display = object.IsToBeShown();
+-//	fprintf(stderr, "dg_type: %d, seg_number: %2d%s, transport_id: %5d, size: %4zu; display: %s\n",
+-//			dg_type, seg_number, last_seg ? " (LAST)" : "", transport_id, seg_size, display ? "true" : "false");
++	MOTObject& obj = it->second;
++	const bool is_header = (dg_type == 3);
++	obj.AddSeg(is_header, seg_number, last_seg, &dg[offset], seg_size);
+ 
+-	// if object shall be shown, update it
++	// check if object shall be shown
++	bool display = obj.IsToBeShown();
++
++	last_progress.transport_id = transport_id;
++	last_progress.seg_number = seg_number;
++	last_progress.last_seg = last_seg;
++	last_progress.is_header = is_header;
++	last_progress.body_received = obj.GetBodyReceived();
++	last_progress.body_size = obj.GetBodySize();
++	has_progress = true;
++
++	// if object shall be shown, capture it for GetFile()
++	if(display) {
++		shown_file = obj.GetFile();
++	}
+ 	return display;
+ }
+diff --git a/src/backend/mot_manager.h b/src/backend/mot_manager.h
+index 477c94e..211b1f0 100644
+--- a/src/backend/mot_manager.h
++++ b/src/backend/mot_manager.h
+@@ -23,6 +23,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <string>
++#include <list>
+ #include <map>
+ #include <vector>
+ 
+@@ -83,11 +84,20 @@ public:
+ 
+ 	void AddSeg(int seg_number, bool last_seg, const uint8_t* data, size_t len);
+ 	bool IsFinished();
+-	size_t GetSize() {return size;}
++	size_t GetSize() const {return size;}
+ 	std::vector<uint8_t> GetData();
+ };
+ 
+ 
++struct MOTProgress {
++	int transport_id = -1;
++	int seg_number = 0;
++	bool last_seg = false;
++	bool is_header = false;
++	size_t body_received = 0;
++	size_t body_size = 0;
++};
++
+ // --- MOTObject -----------------------------------------------------------------
+ class MOTObject {
+ private:
+@@ -104,15 +114,21 @@ public:
+ 
+ 	void AddSeg(bool dg_type_header, int seg_number, bool last_seg, const uint8_t* data, size_t len);
+ 	bool IsToBeShown();
+-	MOT_FILE GetFile() {return result_file;}
++	MOT_FILE GetFile() const {return result_file;}
++	size_t GetBodyReceived() const {return body.GetSize();}
++	size_t GetBodySize() const {return header_received ? result_file.body_size : 0;}
+ };
+ 
+ 
+ // --- MOTManager -----------------------------------------------------------------
+ class MOTManager {
+ private:
+-	MOTObject object;
+-	int current_transport_id;
++	static constexpr size_t MAX_TRACKED_OBJECTS = 8;
++	std::map<int, MOTObject> objects;
++	std::list<int> lru;
++	MOT_FILE shown_file;
++	MOTProgress last_progress;
++	bool has_progress = false;
+ 
+ 	bool ParseCheckDataGroupHeader(const std::vector<uint8_t>& dg, size_t& offset, int& dg_type);
+ 	bool ParseCheckSessionHeader(const std::vector<uint8_t>& dg, size_t& offset, bool& last_seg, int& seg_number, int& transport_id);
+@@ -122,7 +138,9 @@ public:
+ 
+ 	void Reset();
+ 	bool HandleMOTDataGroup(const std::vector<uint8_t>& dg);
+-	MOT_FILE GetFile() {return object.GetFile();}
++	MOT_FILE GetFile() const {return shown_file;}
++	bool HasProgress() const {return has_progress;}
++	MOTProgress GetLastProgress() const {return last_progress;}
+ };
+ 
+ #endif /* MOT_MANAGER_H_ */
+diff --git a/src/backend/msc-handler.cpp b/src/backend/msc-handler.cpp
+index 4c4b661..3d6bffa 100644
+--- a/src/backend/msc-handler.cpp
++++ b/src/backend/msc-handler.cpp
+@@ -62,13 +62,17 @@ bool MscHandler::addSubchannel(
+         ProgrammeHandlerInterface& handler,
+         AudioServiceComponentType ascty,
+         const std::string& dumpFileName,
+-        const Subchannel& sub)
++        const Subchannel& sub,
++        bool decodeAudio)
+ {
+     std::lock_guard<std::mutex> lock(mutex);
+ 
+     // check not already in list
+     for (const auto& stream : streams) {
+         if (stream.subCh.subChId == sub.subChId) {
++            if (stream.dabHandler) {
++                stream.dabHandler->setDecodeAudio(decodeAudio);
++            }
+             return true;
+         }
+     }
+@@ -81,7 +85,8 @@ bool MscHandler::addSubchannel(
+                 sub.bitrate(),
+                 sub.protectionSettings,
+                 handler,
+-                dumpFileName);
++                dumpFileName,
++                decodeAudio);
+ 
+      /* TODO dealing with data
+       s.dabHandler = std::make_shared<DabData>(radioInterface,
+@@ -102,6 +107,34 @@ bool MscHandler::addSubchannel(
+     return true;
+ }
+ 
++bool MscHandler::setSubchannelAudio(const Subchannel& sub, bool decodeAudio)
++{
++    std::lock_guard<std::mutex> lock(mutex);
++    for (const auto& stream : streams) {
++        if (stream.subCh.subChId == sub.subChId) {
++            if (stream.dabHandler) {
++                stream.dabHandler->setDecodeAudio(decodeAudio);
++            }
++            return true;
++        }
++    }
++    return false;
++}
++
++bool MscHandler::setSubchannelMOTAppType(const Subchannel& sub, int appType)
++{
++    std::lock_guard<std::mutex> lock(mutex);
++    for (const auto& stream : streams) {
++        if (stream.subCh.subChId == sub.subChId) {
++            if (stream.dabHandler) {
++                stream.dabHandler->setMOTAppType(appType);
++            }
++            return true;
++        }
++    }
++    return false;
++}
++
+ bool MscHandler::removeSubchannel(const Subchannel& sub)
+ {
+     std::lock_guard<std::mutex> lock(mutex);
+diff --git a/src/backend/msc-handler.h b/src/backend/msc-handler.h
+index 8fa0ed0..56372f5 100644
+--- a/src/backend/msc-handler.h
++++ b/src/backend/msc-handler.h
+@@ -55,7 +55,11 @@ class MscHandler
+                 ProgrammeHandlerInterface& handler,
+                 AudioServiceComponentType ascty,
+                 const std::string& dumpFileName,
+-                const Subchannel& sub);
++                const Subchannel& sub,
++                bool decodeAudio = true);
++
++        bool setSubchannelAudio(const Subchannel& sub, bool decodeAudio);
++        bool setSubchannelMOTAppType(const Subchannel& sub, int appType);
+ 
+         bool removeSubchannel(const Subchannel& sub);
+ 
+diff --git a/src/backend/pad_decoder.cpp b/src/backend/pad_decoder.cpp
+index 2099fa9..1a08add 100644
+--- a/src/backend/pad_decoder.cpp
++++ b/src/backend/pad_decoder.cpp
+@@ -165,7 +165,10 @@ void PADDecoder::Process(const uint8_t *xpad_data, size_t xpad_len, bool exact_x
+ 				// if new Data Group available, append it
+ 				if(mot_decoder.ProcessDataSubfield(start, xpad + xpad_offset, xpad_ci.len)) {
+ 					// if new slide available, show it
+-					if(mot_manager.HandleMOTDataGroup(mot_decoder.GetMOTDataGroup())) {
++					const bool ready = mot_manager.HandleMOTDataGroup(mot_decoder.GetMOTDataGroup());
++					if(mot_manager.HasProgress())
++						observer->PADMOTProgress(mot_manager.GetLastProgress());
++					if(ready) {
+ 						const MOT_FILE new_slide = mot_manager.GetFile();
+ 
+ 						// check file type
+diff --git a/src/backend/pad_decoder.h b/src/backend/pad_decoder.h
+index 4423f17..12484b2 100644
+--- a/src/backend/pad_decoder.h
++++ b/src/backend/pad_decoder.h
+@@ -171,6 +171,7 @@ public:
+ 
+ 	virtual void PADChangeDynamicLabel(const DL_STATE& /*dl*/) {}
+ 	virtual void PADChangeSlide(const MOT_FILE& /*slide*/) {}
++	virtual void PADMOTProgress(const MOTProgress& /*progress*/) {}
+ 
+ 	virtual void PADLengthError(size_t /*announced_xpad_len*/, size_t /*xpad_len*/) {}
+ };
+diff --git a/src/backend/radio-controller.h b/src/backend/radio-controller.h
+index e1193ae..9b6e29d 100644
+--- a/src/backend/radio-controller.h
++++ b/src/backend/radio-controller.h
+@@ -173,6 +173,9 @@ class ProgrammeHandlerInterface {
+          * 0x01 for JPEG, 0x03 for PNG */
+         virtual void onMOT(const mot_file_t& mot_file) = 0;
+ 
++        /* Optional MOT segment progress telemetry for latency breakdown */
++        virtual void onMOTProgress(int /*transportId*/, int /*segNumber*/, bool /*lastSeg*/, bool /*isHeader*/, size_t /*bodyReceived*/, size_t /*bodySize*/) {}
++
+         /* Called when the PAD decoder notices a mismatch between announced
+          * and effective X-PAD length.
+          */
+diff --git a/src/backend/radio-receiver.cpp b/src/backend/radio-receiver.cpp
+index 4bd9a35..9c20c24 100644
+--- a/src/backend/radio-receiver.cpp
++++ b/src/backend/radio-receiver.cpp
+@@ -126,7 +126,41 @@ bool RadioReceiver::playSingleProgramme(ProgrammeHandlerInterface& handler,
+ bool RadioReceiver::addServiceToDecode(ProgrammeHandlerInterface& handler,
+         const std::string& dumpFileName, const Service& s)
+ {
+-    return playProgramme(handler, s, dumpFileName, false);
++    return playProgramme(handler, s, dumpFileName, false, true);
++}
++
++bool RadioReceiver::addServiceToDecode(ProgrammeHandlerInterface& handler,
++        const std::string& dumpFileName, const Service& s, bool decodeAudio)
++{
++    return playProgramme(handler, s, dumpFileName, false, decodeAudio);
++}
++
++bool RadioReceiver::setServiceDecodeAudio(const Service& s, bool decodeAudio)
++{
++    const auto comps = ficHandler.fibProcessor.getComponents(s);
++    for (const auto& sc : comps) {
++        if (sc.transportMode() == TransportMode::Audio) {
++            const auto& subch = ficHandler.fibProcessor.getSubchannel(sc);
++            if (subch.valid()) {
++                return mscHandler.setSubchannelAudio(subch, decodeAudio);
++            }
++        }
++    }
++    return false;
++}
++
++bool RadioReceiver::setServiceMOTAppType(const Service& s, int appType)
++{
++    const auto comps = ficHandler.fibProcessor.getComponents(s);
++    for (const auto& sc : comps) {
++        if (sc.transportMode() == TransportMode::Audio) {
++            const auto& subch = ficHandler.fibProcessor.getSubchannel(sc);
++            if (subch.valid()) {
++                return mscHandler.setSubchannelMOTAppType(subch, appType);
++            }
++        }
++    }
++    return false;
+ }
+ 
+ bool RadioReceiver::removeServiceToDecode(const Service& s)
+@@ -144,7 +178,7 @@ bool RadioReceiver::removeServiceToDecode(const Service& s)
+ }
+ 
+ bool RadioReceiver::playProgramme(ProgrammeHandlerInterface& handler,
+-        const Service& s, const std::string& dumpFileName, bool unique)
++        const Service& s, const std::string& dumpFileName, bool unique, bool decodeAudio)
+ {
+     const auto comps = ficHandler.fibProcessor.getComponents(s);
+     for (const auto& sc : comps) {
+@@ -159,7 +193,7 @@ bool RadioReceiver::playProgramme(ProgrammeHandlerInterface& handler,
+                 if (sc.audioType() == AudioServiceComponentType::DAB ||
+                     sc.audioType() == AudioServiceComponentType::DABPlus) {
+                     mscHandler.addSubchannel(
+-                            handler, sc.audioType(), dumpFileName, subch);
++                            handler, sc.audioType(), dumpFileName, subch, decodeAudio);
+                     return true;
+                 }
+             }
+diff --git a/src/backend/radio-receiver.h b/src/backend/radio-receiver.h
+index 2e0c6e9..9223415 100644
+--- a/src/backend/radio-receiver.h
++++ b/src/backend/radio-receiver.h
+@@ -78,6 +78,12 @@ class RadioReceiver {
+         bool addServiceToDecode(ProgrammeHandlerInterface& handler,
+                 const std::string& dumpFileName, const Service& s);
+ 
++        bool addServiceToDecode(ProgrammeHandlerInterface& handler,
++                const std::string& dumpFileName, const Service& s, bool decodeAudio);
++
++        bool setServiceDecodeAudio(const Service& s, bool decodeAudio);
++        bool setServiceMOTAppType(const Service& s, int appType);
++
+         bool removeServiceToDecode(const Service& s);
+ 
+         uint16_t getEnsembleId(void) const;
+@@ -106,7 +112,8 @@ class RadioReceiver {
+         bool playProgramme(ProgrammeHandlerInterface& handler,
+                 const Service& s,
+                 const std::string& dumpFileName,
+-                bool unique);
++                bool unique,
++                bool decodeAudio = true);
+ 
+         DABParams params; // Defaults to TM1 parameters
+ 
+diff --git a/src/backend/subchannel_sink.h b/src/backend/subchannel_sink.h
+index 826c9d2..4800da6 100644
+--- a/src/backend/subchannel_sink.h
++++ b/src/backend/subchannel_sink.h
+@@ -86,6 +86,7 @@ public:
+ 	virtual ~SubchannelSink() {}
+ 
+ 	virtual void Feed(const uint8_t *data, size_t len) = 0;
++	virtual void SetDecodeAudio(bool /*enabled*/) {}
+ 	std::string GetUntouchedStreamFileExtension() {return untouched_stream_file_extension;}
+ 	void AddUntouchedStreamConsumer(UntouchedStreamConsumer* consumer) {
+ 		std::lock_guard<std::mutex> lock(uscs_mutex);

@@ -1,0 +1,975 @@
+@import '@fontsource/manrope/latin-300.css';
+@import '@fontsource/manrope/latin-400.css';
+@import '@fontsource/manrope/latin-500.css';
+@import '@fontsource/manrope/latin-600.css';
+@import '@fontsource/manrope/latin-ext-300.css';
+@import '@fontsource/manrope/latin-ext-400.css';
+@import '@fontsource/manrope/latin-ext-500.css';
+@import '@fontsource/manrope/latin-ext-600.css';
+@import 'tailwindcss';
+@import './design/tokens.css';
+
+/* Yatay geniş düzen (masaüstü, yatay tablet/telefon). */
+@custom-variant wide (@media (orientation: landscape) and (min-width: 640px));
+/* Yatay telefon: yükseklik çok dar. */
+@custom-variant flat (@media (orientation: landscape) and (max-height: 500px));
+/* iPhone Safari araç çubukları açıkken görünür yükseklik ~660 px. */
+@custom-variant short (@media (max-height: 740px) and (orientation: portrait));
+
+@theme {
+  --font-sans: var(--font-sans);
+  --color-night: var(--surface-canvas);
+  --color-cyan: var(--accent-primary);
+  --color-glow: var(--accent-bright);
+}
+
+/* Aynı kartta yeni DAB+ görseli gelince ışığın rengi akar. İstasyon geçişinde renk
+   canlandırılmaz; hazır boyanmış ışıkların saydamlığı karuselin konumuyla karışır. */
+.ambient-transition {
+  transition:
+    --amb-a var(--dur-ambient) ease,
+    --amb-b var(--dur-ambient) ease;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  overflow: hidden;
+}
+
+html {
+  background: var(--surface-canvas);
+  scroll-padding-bottom: calc(3.5rem + var(--safe-bottom));
+}
+
+body {
+  background: transparent;
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+  overflow-wrap: break-word;
+}
+
+#root {
+  position: relative;
+  isolation: isolate;
+}
+
+img,
+video {
+  max-inline-size: 100%;
+  block-size: auto;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+button,
+[role='button'] {
+  touch-action: manipulation;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.36;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 2px;
+}
+
+[role='dialog']:focus-visible {
+  outline: none;
+}
+
+/* iOS Safari odaklanınca otomatik yakınlaştırmasın. */
+input:not([type='range']) {
+  font-size: 16px;
+}
+
+/* ==========================================================================
+   Sahne: tek ışık kaynağı tepede, hafif önde. Kartlar parlak koyu zeminde duran
+   camlı levhalardır. Buradaki her katman bir kez boyanır; harekette yalnızca
+   transform ve opacity değişir.
+   ========================================================================== */
+
+/* Bant kırıcı doku: koyu geçişlerin 8 bitlik basamaklarını dağıtır (0–4/255). */
+.dither {
+  background: url('./design/dither.png') 0 0 / 128px 128px;
+}
+
+@media (min-resolution: 1.5dppx) {
+  .dither {
+    background-size: 64px 64px;
+  }
+}
+
+/* Firefox (WebRender), perspektif içindeki her degradeyi yuvarlak köşe maskesiyle ayrı ayrı ekran
+   uzayında çizer; 5K ekranda kart başına ~15 ms GPU. Görüntüyü değiştirmeyen bu süzgeç kartı önce
+   düz bir ara yüzeye çizdirir, perspektif tek dokuya uygulanır. Diğer motorlar zaten böyle yapar. */
+@supports (-moz-appearance: none) {
+  .card-body {
+    filter: brightness(1.0001);
+  }
+}
+
+.card-shadow,
+.card-lift,
+.card-slab,
+.card-face,
+.card-gloss,
+.card-shade {
+  position: absolute;
+  inset: 0;
+  border-radius: 11%;
+  pointer-events: none;
+}
+
+/* Her kartın kendi gölgesi: temas → yakın → orta. Hepsi düşey, hepsi istasyon renginde koyu. */
+.card-shadow {
+  --shadow: color-mix(in oklab, var(--ca) 16%, #010205);
+  box-shadow:
+    0 1px 1px color-mix(in srgb, var(--shadow) 60%, transparent),
+    0 3px 5px -1px color-mix(in srgb, var(--shadow) 52%, transparent),
+    0 7px 11px -3px color-mix(in srgb, var(--shadow) 48%, transparent),
+    0 15px 22px -7px color-mix(in srgb, var(--shadow) 46%, transparent);
+}
+
+/* Öndeki kart komşularını yandan gölgeler, duvara renk bırakır. Aşağı düşen uzun gölge
+   yoktur: kart zeminde durur, orada yalnız temas gölgesi ve yansıma olur. */
+.card-lift {
+  will-change: opacity;
+  box-shadow:
+    0 0 0 0.5px rgb(0 0 0 / 0.5),
+    0 0 14px -1px rgb(0 0 0 / 0.42),
+    0 0 40px -4px rgb(0 0 0 / 0.6),
+    0 2px 74px -6px rgb(0 0 0 / 0.5),
+    0 -10px 84px -10px color-mix(in oklab, var(--cb) 34%, transparent);
+}
+
+.card-slab {
+  will-change: transform;
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--cb) 48%, #f4f8ff),
+    color-mix(in oklab, var(--cb) 62%, #0a0f18) 16%,
+    color-mix(in oklab, var(--ca) 62%, #05070c) 62%,
+    #05070c
+  );
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.2),
+    0 0 4px rgb(0 0 0 / 0.03);
+}
+
+/* Katman kutusu görünmez gölgeyle birkaç piksel taşar: eğik kenarlar doku içinde
+   yumuşatılır, katmanın sert sınırına denk gelip tırtıklanmaz. */
+.card-face {
+  overflow: hidden;
+  isolation: isolate;
+  box-shadow: 0 0 4px rgb(0 0 0 / 0.03);
+}
+
+/* Pah: üst kenar ışığı yakalar, yanlarda söner, altta yalnız zeminin rengi kalır. */
+.card-face::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.25px;
+  background: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 0.82),
+    rgb(255 255 255 / 0.34) 14%,
+    rgb(255 255 255 / 0.13) 52%,
+    color-mix(in oklab, var(--cb) 52%, transparent)
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+}
+
+/* Pahın iç yüzü: üstte ince parıltı, altta koyulaşan dönüş. */
+.card-face::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 1.5px 1px rgb(255 255 255 / 0.26),
+    inset 0 14px 22px -16px rgb(255 255 255 / 0.4),
+    inset 0 -1.5px 1px rgb(0 0 0 / 0.3),
+    inset 0 -26px 34px -28px rgb(0 0 0 / 0.55);
+}
+
+.card-chip {
+  z-index: 2;
+  background: rgb(6 9 15 / 0.66);
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.13),
+    0 1px 3px rgb(0 0 0 / 0.3);
+}
+
+.card-gloss {
+  will-change: opacity;
+  background: linear-gradient(
+    112deg,
+    transparent 4%,
+    rgb(255 255 255 / 0.018) 14%,
+    rgb(255 255 255 / 0.062) 24%,
+    rgb(255 255 255 / 0.115) 33%,
+    rgb(255 255 255 / 0.13) 38%,
+    rgb(255 255 255 / 0.1) 43%,
+    rgb(255 255 255 / 0.045) 53%,
+    rgb(255 255 255 / 0.012) 64%,
+    transparent 76%
+  );
+}
+
+/* Yana dönen kart: iç kenar öndeki kartın gölgesinde kalır, dış kenar ışık alır. */
+.card-shade {
+  will-change: transform, opacity;
+  box-shadow: 0 0 4px rgb(0 0 0 / 0.03);
+  background:
+    linear-gradient(
+      98deg,
+      transparent 52%,
+      rgb(255 255 255 / 0.03) 63%,
+      rgb(255 255 255 / 0.105) 76%,
+      rgb(255 255 255 / 0.12) 82%,
+      rgb(255 255 255 / 0.07) 90%,
+      rgb(255 255 255 / 0.03)
+    ),
+    linear-gradient(
+      90deg,
+      rgb(2 4 9 / 0.8),
+      rgb(2 4 9 / 0.6) 22%,
+      rgb(2 4 9 / 0.38) 50%,
+      rgb(2 4 9 / 0.22) 78%,
+      rgb(2 4 9 / 0.16)
+    );
+}
+
+/* Zemine değdiği yer. */
+.card-contact {
+  position: absolute;
+  inset: auto -4% -9px;
+  height: 18px;
+  background: radial-gradient(50% 50%, rgb(0 0 0 / 0.92), rgb(0 0 0 / 0.62) 46%, rgb(0 0 0 / 0.2) 76%, transparent);
+}
+
+.card-reflection {
+  position: absolute;
+  inset: calc(100% + 1px) -10px auto;
+  padding-inline: 10px;
+  overflow: hidden;
+  opacity: 0.46;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(180deg, #000, rgb(0 0 0 / 0.56) 22%, rgb(0 0 0 / 0.22) 52%, rgb(0 0 0 / 0.06) 80%, transparent);
+  mask-image: linear-gradient(180deg, #000, rgb(0 0 0 / 0.56) 22%, rgb(0 0 0 / 0.22) 52%, rgb(0 0 0 / 0.06) 80%, transparent);
+}
+
+.card-reflection > span {
+  filter: blur(2.5px);
+}
+
+.art-backdrop {
+  position: absolute;
+  inset: -12%;
+  background-position: center;
+  background-size: cover;
+  filter: blur(18px) brightness(0.76) saturate(1.2);
+}
+
+/* 4:3 slayt karenin ortasında durur; üst ve alt kenarı bulanık kopyasına karışır. */
+.art-slide {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  max-height: 100%;
+  margin: auto;
+  object-fit: contain;
+  -webkit-mask-image: linear-gradient(180deg, transparent, #000 9%, #000 91%, transparent);
+  mask-image: linear-gradient(180deg, transparent, #000 9%, #000 91%, transparent);
+}
+
+/* İstasyonun adı yayından düzelince (kart aynı) sertçe değişmez. */
+.text-settle {
+  animation: text-settle 260ms var(--ease-out);
+}
+
+@keyframes text-settle {
+  from {
+    opacity: 0.25;
+  }
+}
+
+.needle {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.needle-line {
+  position: absolute;
+  top: 4px;
+  left: -1px;
+  width: 2px;
+  height: 28px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #fff, var(--accent-bright) 26%, var(--accent-primary));
+  box-shadow:
+    0 0 5px rgb(125 211 252 / 0.75),
+    0 0 14px 1px rgb(56 182 255 / 0.4);
+}
+
+.needle-line::before {
+  content: '';
+  position: absolute;
+  top: -2px;
+  left: 50%;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 0 8px rgb(125 211 252 / 0.9);
+  transform: translateX(-50%);
+}
+
+.needle-light {
+  position: absolute;
+  top: 0;
+  left: -64px;
+  width: 128px;
+  height: 100%;
+  background: radial-gradient(50% 62% at 50% 62%, rgb(56 182 255 / 0.26), rgb(56 182 255 / 0.12) 38%, rgb(56 182 255 / 0.03) 72%, transparent);
+}
+
+/* ==========================================================================
+   Katman Yüzeyleri (Cam derinliği yalnızca işlevsel katmanlarda)
+   ========================================================================== */
+
+.surface-glass {
+  background: linear-gradient(
+    180deg var(--in-oklab),
+    rgb(255 255 255 / 0.055),
+    var(--surface-glass) 38%,
+    rgb(9 13 20 / 0.82)
+  );
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-deck);
+  -webkit-backdrop-filter: blur(var(--blur-glass)) saturate(135%);
+  backdrop-filter: blur(var(--blur-glass)) saturate(135%);
+}
+
+.surface-sheet {
+  background: linear-gradient(
+    180deg var(--in-oklab),
+    rgb(22 30 46 / 0.94),
+    var(--surface-glass-strong) 28%,
+    rgb(8 11 18 / 0.97)
+  );
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-sheet);
+  -webkit-backdrop-filter: blur(var(--blur-sheet)) saturate(130%);
+  backdrop-filter: blur(var(--blur-sheet)) saturate(130%);
+}
+
+.surface-deck {
+  background: linear-gradient(
+    180deg var(--in-oklab),
+    rgb(20 27 40 / 0.72),
+    var(--surface-deck) 45%,
+    rgb(8 11 18 / 0.86)
+  );
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-deck);
+  -webkit-backdrop-filter: blur(var(--blur-glass)) saturate(130%);
+  backdrop-filter: blur(var(--blur-glass)) saturate(130%);
+}
+
+.surface-card {
+  background: rgb(255 255 255 / 0.032);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+}
+
+.surface-recessed {
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+}
+
+/* ==========================================================================
+   Dokunmatik Kontroller (en az 44x44 px, net basma geri bildirimi)
+   ========================================================================== */
+
+.control-key {
+  background: var(--surface-interactive);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-normal) var(--ease-out),
+    transform var(--dur-press) var(--ease-spring),
+    color var(--dur-fast) var(--ease-out);
+}
+
+@media (hover: hover) {
+  .control-key:hover:not(:disabled) {
+    background: var(--surface-interactive-hover);
+    border-color: var(--border-strong);
+  }
+}
+
+.control-key:active:not(:disabled) {
+  transform: scale(0.96);
+  background: var(--surface-interactive-active);
+  border-color: var(--accent-border);
+}
+
+.control-key-active {
+  background: linear-gradient(
+    180deg var(--in-oklab),
+    rgb(56 182 255 / 0.16),
+    rgb(56 182 255 / 0.08)
+  );
+  border-color: rgb(125 211 252 / 0.38);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.12);
+  color: var(--ink-primary);
+}
+
+/* Tepeden ışık alan bombeli cam düğme: temas + yakın + yumuşak gölge, tek üst parıltı. */
+.control-primary {
+  position: relative;
+  background:
+    radial-gradient(92% 58% at 50% -4%, rgb(226 244 255 / 0.42), rgb(190 228 255 / 0.12) 58%, transparent),
+    radial-gradient(90% 60% at 50% 112%, rgb(56 182 255 / 0.42), transparent),
+    linear-gradient(180deg var(--in-oklab), rgb(44 98 142 / 0.94), rgb(12 38 64 / 0.96));
+  border: 1px solid rgb(148 214 250 / 0.5);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.42),
+    inset 0 -1px 0 rgb(0 0 0 / 0.38),
+    0 1px 2px rgb(0 0 0 / 0.7),
+    0 6px 12px -3px rgb(0 0 0 / 0.6),
+    0 16px 30px -10px rgb(0 0 0 / 0.72),
+    0 0 30px -8px rgb(56 182 255 / 0.4);
+  color: #ffffff;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    filter var(--dur-fast) var(--ease-out),
+    transform var(--dur-press) var(--ease-spring);
+}
+
+@media (hover: hover) {
+  .control-primary:hover:not(:disabled) {
+    border-color: var(--accent-bright);
+    filter: brightness(1.1);
+  }
+}
+
+.control-primary:active:not(:disabled) {
+  transform: scale(0.94);
+  transition-duration: 90ms;
+}
+
+/* Oynat/Sustur: iki simge aynı yerde, biri büyürken öteki çekilir. */
+.play-glyph {
+  grid-area: 1 / 1;
+  transition:
+    opacity 140ms var(--ease-out),
+    scale var(--dur-press) var(--ease-spring);
+}
+
+.play-glyph[data-on='false'] {
+  opacity: 0;
+  scale: 0.5;
+}
+
+/* Cetvelin yanındaki ±0,1 düğmeleri: aynı ışık, daha sakin malzeme. */
+.control-round {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: var(--touch-min);
+  height: var(--touch-min);
+  border-radius: 50%;
+  border: 1px solid rgb(255 255 255 / 0.09);
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.075), rgb(255 255 255 / 0.018));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.1),
+    0 1px 2px rgb(0 0 0 / 0.5),
+    0 6px 14px -6px rgb(0 0 0 / 0.6);
+  color: var(--ink-secondary);
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-press) var(--ease-spring);
+}
+
+@media (hover: hover) {
+  .control-round:hover {
+    border-color: rgb(255 255 255 / 0.2);
+    color: var(--ink-primary);
+  }
+}
+
+.control-round:active {
+  transform: scale(0.92);
+  transition-duration: 90ms;
+}
+
+/* Sekme / bölüm üst başlık etiketi */
+.eyebrow {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.tab-indicator {
+  position: absolute;
+  inset-inline: 14%;
+  bottom: 0;
+  z-index: 10;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--accent-bright) 22%,
+    var(--accent-bright) 78%,
+    transparent
+  );
+  box-shadow: 0 0 10px 0 rgb(56 182 255 / 0.55);
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* ==========================================================================
+   Container Query Düzenleri (ControlDock: MBUX yüzen kontroller)
+   Varsayılan (>480px): tablet & masaüstünde kutusuz yüzen ikonlar + etiket
+   Mobil (<=480px dikey): sadeleştirilmiş tek elle kontrol
+   ========================================================================== */
+
+.dock-container {
+  min-width: 0;
+}
+
+.dock-grid {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+}
+
+.dock-transport {
+  order: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+}
+
+.dock-step-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 68px;
+  min-height: 54px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-press) var(--ease-spring);
+}
+
+.dock-step-caption {
+  display: block;
+  font-size: var(--text-xs);
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  color: var(--ink-tertiary);
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+@media (hover: hover) {
+  .dock-step-btn:hover:not(:disabled) {
+    background: rgb(255 255 255 / 0.05);
+    color: var(--ink-primary);
+  }
+  .dock-step-btn:hover:not(:disabled) .dock-step-caption {
+    color: var(--ink-secondary);
+  }
+}
+
+.dock-step-btn:active:not(:disabled) {
+  transform: scale(0.95);
+  background: rgb(255 255 255 / 0.09);
+}
+
+.dock-utilities {
+  display: contents;
+}
+
+.dock-group-left {
+  order: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.dock-group-right {
+  order: 3;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.dock-utility-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 68px;
+  min-height: 54px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: var(--text-xs);
+  font-weight: 400;
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-press) var(--ease-spring);
+}
+
+.dock-utility-caption {
+  color: var(--ink-tertiary);
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+@media (hover: hover) {
+  .dock-utility-btn:hover:not(:disabled) {
+    background: rgb(255 255 255 / 0.05);
+    color: var(--ink-primary);
+  }
+  .dock-utility-btn:hover:not(:disabled) .dock-utility-caption {
+    color: var(--ink-secondary);
+  }
+}
+
+.dock-utility-btn:active:not(:disabled) {
+  transform: scale(0.95);
+  background: rgb(255 255 255 / 0.09);
+}
+
+.dock-utility-btn[aria-pressed='true'] {
+  color: var(--accent-bright);
+}
+
+.dock-utility-btn[aria-pressed='true'] .dock-utility-caption {
+  color: var(--accent-bright);
+  font-weight: 500;
+}
+
+/* Masaüstü / tablette "Daha fazla" gizli; 4 ikincil ikon doğrudan görünür */
+.dock-item-more {
+  display: none;
+}
+
+/* Mobil dikey (<= 480 px) — SEÇENEK B: Apple Music / Spotify hiyerarşisi
+   Üst: ince frekans cetveli · Orta: saf [Önceki · Oynat · Sonraki] · Alt: çerçevesiz [Liste · Favori · Daha Fazla] */
+@media (max-width: 480px) and (orientation: portrait) {
+  .footer-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .footer-scale {
+    order: 1;
+  }
+
+  .dock-container {
+    order: 2;
+  }
+
+  .dock-grid {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .dock-transport {
+    order: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 28px;
+  }
+
+  .dock-step-btn {
+    display: grid;
+    place-items: center;
+    width: 48px;
+    height: 48px;
+    min-width: 48px;
+    min-height: 48px;
+    padding: 0;
+    border-radius: var(--radius-pill);
+  }
+
+  .dock-utilities {
+    order: 2;
+    display: flex;
+    align-items: center;
+    justify-content: space-around;
+    width: 100%;
+    max-width: 300px;
+  }
+
+  .dock-group-left,
+  .dock-group-right {
+    display: contents;
+  }
+
+  .dock-item-scan,
+  .dock-item-audio {
+    display: none;
+  }
+
+  .dock-item-list {
+    order: 1;
+  }
+
+  .dock-item-fav {
+    order: 2;
+  }
+
+  .dock-item-more {
+    order: 3;
+    display: flex;
+  }
+
+  .dock-utility-btn {
+    flex-direction: row;
+    gap: 6px;
+    min-width: var(--touch-min);
+    min-height: var(--touch-min);
+    padding: 0 12px;
+    border-radius: var(--radius-pill);
+    color: var(--ink-tertiary);
+  }
+
+  .dock-step-caption,
+  .dock-utility-caption {
+    display: none;
+  }
+}
+
+/* Yatay telefon: yüksekliği korumak için tek satır kutusuz kompakt ikon şeridi */
+@media (orientation: landscape) and (max-height: 500px) {
+  .dock-grid {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .dock-transport {
+    order: 2;
+    gap: 4px;
+  }
+
+  .dock-step-btn {
+    width: var(--touch-min);
+    height: var(--touch-min);
+    min-width: var(--touch-min);
+    min-height: var(--touch-min);
+    padding: 0;
+  }
+
+  .dock-step-caption,
+  .dock-utility-caption {
+    display: none;
+  }
+
+  .dock-group-left,
+  .dock-group-right {
+    gap: 4px;
+  }
+
+  .dock-utility-btn {
+    flex-direction: row;
+    min-width: var(--touch-min);
+    min-height: var(--touch-min);
+    width: var(--touch-min);
+    height: var(--touch-min);
+    padding: 0;
+  }
+}
+
+/* ==========================================================================
+   Modern Range Slider (Modern Web Guidance · slider + 44px dokunma alanı)
+   ========================================================================== */
+
+input[type='range'] {
+  --slider-track-size: 4px;
+  --slider-thumb-size: 22px;
+  --slider-track-color: rgb(255 255 255 / 0.16);
+  --slider-fill-color: var(--accent-primary);
+
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: 100%;
+  block-size: var(--touch-min);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+input[type='range']::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(
+    to right,
+    var(--slider-fill-color) var(--fill, 0%),
+    var(--slider-track-color) var(--fill, 0%)
+  );
+}
+
+input[type='range']::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border-radius: var(--radius-pill);
+  border: 2px solid var(--accent-bright);
+  background: var(--ink-primary);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.65);
+}
+
+input[type='range']::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--slider-track-color);
+}
+
+input[type='range']::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: var(--radius-pill);
+  background: var(--slider-fill-color);
+}
+
+input[type='range']::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border: 2px solid var(--accent-bright);
+  border-radius: var(--radius-pill);
+  background: var(--ink-primary);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.65);
+}
+
+input[type='range']:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+input[type='range']:focus-visible {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+input:not([type='range'], [type='file']):focus {
+  outline: none;
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* ==========================================================================
+   Animasyonlar & Erişilebilirlik Yedekleri
+   ========================================================================== */
+
+@keyframes marquee {
+  0%,
+  12% {
+    transform: translateX(0);
+  }
+  88%,
+  100% {
+    transform: translateX(var(--marquee-shift));
+  }
+}
+
+@keyframes sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(350%);
+  }
+}
+
+/* iOS/macOS "Saydamlığı Azalt" tercihi ve düşük güçlü GPU yedeği */
+@media (prefers-reduced-transparency: reduce) {
+  .surface-glass,
+  .surface-sheet,
+  .surface-deck {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--surface-raised);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}
